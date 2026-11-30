@@ -1,0 +1,462 @@
+//! ambiente: a distance-readable system monitor.
+//!
+//! A procedural flow field whose colour, speed and turbulence follow the machine's overall
+//! state, with three numbers in the middle: CPU %, temperature, free memory.
+
+mod health;
+mod metrics;
+mod overlay;
+mod render;
+mod theme;
+
+use health::{Cause, Hysteresis, Level};
+use metrics::Snapshot;
+use render::{FieldParams, Renderer};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+use theme::{Rgb, lerp3, theme};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+const HELP: &str = "ambiente: monitor de sistema para ver de lejos
+
+USO: ambiente [opciones]
+
+  --monitor <nombre|n>   monitor donde mostrarse (por defecto, el principal)
+  --list-monitors        lista los monitores y sale
+  --windowed             ventana normal en vez de pantalla completa
+  --fps <n>              cuadros por segundo (por defecto, la frecuencia del monitor)
+  --stats                imprime los fps reales cada 5 s
+  --particles <n>        número de partículas (por defecto 30000)
+  --interval <ms>        intervalo de muestreo (por defecto 1000)
+  --demo <estado>        datos de ejemplo: calm | busy | strained | critical
+  Esc o q                salir";
+
+struct Args {
+    monitor: Option<String>,
+    list_monitors: bool,
+    windowed: bool,
+    fps: Option<u32>,
+    stats: bool,
+    particles: u32,
+    interval: Duration,
+    demo: Option<Level>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        monitor: None,
+        list_monitors: false,
+        windowed: false,
+        fps: None,
+        stats: false,
+        particles: 30_000,
+        interval: Duration::from_millis(1000),
+        demo: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = |name: &str| it.next().ok_or(format!("falta el valor de {name}"));
+        match arg.as_str() {
+            "--monitor" => a.monitor = Some(val("--monitor")?),
+            "--list-monitors" => a.list_monitors = true,
+            "--windowed" => a.windowed = true,
+            "--fps" => a.fps = Some(val("--fps")?.parse::<u32>().map_err(|_| "--fps debe ser un número")?.max(1)),
+            "--stats" => a.stats = true,
+            "--particles" => {
+                a.particles = val("--particles")?.parse().map_err(|_| "--particles debe ser un número")?;
+                a.particles = a.particles.clamp(1_000, 2_000_000);
+            }
+            "--interval" => {
+                let ms: u64 = val("--interval")?.parse().map_err(|_| "--interval debe ser un número")?;
+                a.interval = Duration::from_millis(ms.max(100));
+            }
+            "--demo" => {
+                a.demo = Some(match val("--demo")?.as_str() {
+                    "calm" => Level::Calm,
+                    "busy" => Level::Busy,
+                    "strained" => Level::Strained,
+                    "critical" => Level::Critical,
+                    other => return Err(format!("estado desconocido: {other}")),
+                })
+            }
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("opción desconocida: {other}\n\n{HELP}")),
+        }
+    }
+    Ok(a)
+}
+
+/// Fixed snapshots for reviewing each look without stressing the machine.
+fn demo_snapshot(level: Level) -> Snapshot {
+    let (cpu, temp, avail, threads, io, gpu): (f32, f32, f32, &[f32], f32, f32) = match level {
+        Level::Calm => (6.0, 49.0, 57.1, &[4., 6., 3., 5., 8., 4., 6., 3., 5., 7., 4., 6., 3., 4., 5., 6.], 0.0, 3.0),
+        Level::Busy => (38.0, 70.0, 49.8, &[41., 35., 52., 30., 44., 39., 28., 47., 36., 33., 40., 29., 45., 38., 31., 42.], 0.0, 15.0),
+        Level::Strained => (14.0, 67.0, 54.5, &[10., 14., 16., 11., 16., 12., 13., 12., 14., 14., 18., 15., 10., 12., 9., 18.], 40.0, 20.0),
+        Level::Critical => (92.0, 88.0, 21.4, &[95., 90., 97., 88., 93., 96., 91., 94., 89., 92., 98., 90., 94., 95., 87., 93.], 12.0, 30.0),
+    };
+    Snapshot {
+        cpu_total: cpu,
+        threads: threads.to_vec(),
+        temp_c: Some(temp),
+        mem_avail_gib: avail,
+        mem_used_pct: (1.0 - avail / 62.7) * 100.0,
+        psi_io: io,
+        disk_busy: if io > 0.0 { 90.0 } else { 0.0 },
+        gpu_util: Some(gpu),
+        ..Default::default()
+    }
+}
+
+/// Smoothed visual state, advanced every frame.
+struct Scene {
+    hyst: Hysteresis,
+    level: Level,
+    cause: Option<Cause>,
+    snap: Snapshot,
+    last_sample: Option<Instant>,
+
+    palette: [Rgb; 3],
+    accent: Rgb,
+    alpha: f32,
+    speed: f32,
+    curl: f32,
+    cpu: f32,
+    io: f32,
+    vortex: f32,
+
+    time: f32,
+    time_z: f32,
+    frame: u32,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let t = theme(Level::Calm);
+        Scene {
+            hyst: Hysteresis::new(),
+            level: Level::Calm,
+            cause: None,
+            snap: Snapshot::default(),
+            last_sample: None,
+            palette: t.colors,
+            accent: t.accent,
+            alpha: t.alpha,
+            speed: t.speed,
+            curl: t.curl,
+            cpu: 0.0,
+            io: 0.0,
+            vortex: 0.0,
+            time: 0.0,
+            time_z: 0.0,
+            frame: 0,
+        }
+    }
+
+    fn on_snapshot(&mut self, s: Snapshot, now: Instant) {
+        let elapsed = self.last_sample.map_or(Duration::ZERO, |t| now - t);
+        self.last_sample = Some(now);
+        let (score, cause) = health::score(&s);
+        self.level = self.hyst.update(score, elapsed);
+        self.cause = (self.level > Level::Calm).then_some(cause);
+        self.snap = s;
+    }
+
+    fn advance(&mut self, dt: f32) {
+        let ease = |rate: f32| 1.0 - (-dt * rate).exp();
+        let t = theme(self.level);
+        let k = ease(1.5);
+        for (c, target) in self.palette.iter_mut().zip(t.colors) {
+            *c = lerp3(*c, target, k);
+        }
+        self.accent = lerp3(self.accent, t.accent, k);
+        self.alpha += (t.alpha - self.alpha) * k;
+        self.speed += (t.speed - self.speed) * k;
+        self.curl += (t.curl - self.curl) * k;
+        self.cpu += (self.snap.cpu_total / 100.0 - self.cpu) * ease(4.0);
+        let io = self.snap.io_pressure();
+        self.io += (io / 100.0 - self.io) * ease(2.0);
+        // the I/O vortex only forms once pressure is meaningful
+        let show_vortex = if io >= 20.0 { 1.0 } else { 0.0 };
+        self.vortex += (show_vortex - self.vortex) * ease(2.0);
+    }
+
+    fn params(&mut self, r: &Renderer, dt: f32) -> FieldParams {
+        let l = r.layout;
+        let (w, h) = r.size();
+        let dt60 = (dt * 60.0).min(4.0);
+        let speed = self.speed * (0.85 + 0.9 * self.cpu);
+        let curl = self.curl + 0.6 * self.cpu;
+        self.time += dt;
+        self.time_z += 0.0025 * speed * dt60;
+        self.frame = self.frame.wrapping_add(1);
+        let pal = |c: Rgb| [c[0], c[1], c[2], 1.0];
+        let step = speed * 1.6 * l.s * dt60;
+        let v = l.p(overlay::VORTEX[0], overlay::VORTEX[1]);
+        FieldParams {
+            res: [w as f32, h as f32],
+            scale: l.s,
+            time_z: self.time_z,
+            center: l.p(overlay::CENTER[0], overlay::CENTER[1]),
+            step,
+            vortex: [v[0], v[1], overlay::VORTEX[2] * l.s, self.io * self.vortex],
+            curl,
+            noise_f: 0.0016 / l.s,
+            seed: self.frame,
+            n_particles: r.n_particles,
+            alpha: self.alpha * 11_000.0 / r.n_particles as f32 * 2.2 * step.clamp(0.05, 1.0).sqrt(),
+            dt60,
+            fade: 1.0 - (1.0 - 0.028f32).powf(dt60),
+            gain: 1.0,
+            time: self.time,
+            palette: [pal(self.palette[0]), pal(self.palette[1]), pal(self.palette[2])],
+        }
+    }
+
+    /// Pushes numbers and colours into the labels; returns true if anything changed.
+    fn update_labels(&self, r: &mut Renderer) -> bool {
+        let s = &self.snap;
+        let ink = theme::INK;
+        let color = |c: Cause| if self.cause == Some(c) { self.accent } else { ink };
+        let values = [
+            (format!("{:.0}", s.cpu_total), color(Cause::Cpu)),
+            (s.temp_c.map_or("--".into(), |t| format!("{t:.0}")), color(Cause::Temp)),
+            (format!("{:.1}", s.mem_avail_gib), color(Cause::Mem)),
+        ];
+        let mut changed = false;
+        for (label, (value, c)) in r.labels.iter_mut().zip(values) {
+            let moved = (0..3).any(|i| (label.color[i] - c[i]).abs() > 0.004);
+            if label.value != value || moved {
+                label.value = value;
+                label.color = c;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Writes the local date and time into the top label, e.g. "Mon 30/11 · 12:15pm";
+/// returns true if it changed (once a minute).
+fn update_clock(r: &mut Renderer) -> bool {
+    use chrono::{Datelike, Timelike};
+    let t = chrono::Local::now();
+    let (pm, hour) = t.hour12();
+    let text = format!(
+        "{} {:02}/{:02}  ·  {}:{:02}{}",
+        t.weekday(),
+        t.day(),
+        t.month(),
+        hour,
+        t.minute(),
+        if pm { "pm" } else { "am" }
+    );
+    let label = &mut r.labels[render::CLOCK];
+    if label.value == text {
+        return false;
+    }
+    label.value = text;
+    label.color = lerp3([0.0; 3], theme::INK, 0.72);
+    true
+}
+
+struct App {
+    args: Args,
+    rx: Receiver<Snapshot>,
+    /// Handed to the data thread once the GPU is up (see `resumed`).
+    tx: Option<Sender<Snapshot>>,
+    renderer: Option<Renderer>,
+    scene: Scene,
+    last_frame: Instant,
+    next_frame: Instant,
+    fps: u32,
+    stats: (u32, Instant),
+    /// Next time to refresh the date and time at the top.
+    clock_at: Instant,
+}
+
+impl App {
+    fn start_data(&mut self) {
+        let Some(tx) = self.tx.take() else { return };
+        if let Some(level) = self.args.demo {
+            let interval = self.args.interval;
+            std::thread::spawn(move || {
+                while tx.send(demo_snapshot(level)).is_ok() {
+                    std::thread::sleep(interval);
+                }
+            });
+        } else if let Err(e) = metrics::spawn(self.args.interval, tx) {
+            eprintln!("no se pudieron leer las métricas: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    fn frame(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+
+        while let Ok(mut s) = self.rx.try_recv() {
+            // Don't let our own drawing count as machine load.
+            if let (Some(g), Some(own)) = (s.gpu_util, r.own_gpu_frac()) {
+                s.gpu_util = Some((g - own * 100.0).max(0.0));
+            }
+            self.scene.on_snapshot(s, now);
+        }
+        self.scene.advance(dt);
+        if self.scene.update_labels(r) {
+            r.mark_text_dirty();
+        }
+        if now >= self.clock_at {
+            self.clock_at = now + Duration::from_secs(1);
+            if update_clock(r) {
+                r.mark_text_dirty();
+            }
+        }
+        let params = self.scene.params(r, dt);
+        r.render(&params);
+        if self.args.stats {
+            self.stats.0 += 1;
+            let secs = (now - self.stats.1).as_secs_f32();
+            if secs >= 5.0 {
+                let sn = &self.scene.snap;
+                let (score, cause) = health::score(sn);
+                eprintln!(
+                    "{:.1} fps · {:?} (puntaje {score:.0}, {cause:?}) · cpu {:.0} temp {:?} gpu ajena {:?} (propia {:.0} %) psi_io {:.0} disco {:.1}",
+                    self.stats.0 as f32 / secs,
+                    self.scene.level,
+                    sn.cpu_total,
+                    sn.temp_c,
+                    sn.gpu_util,
+                    r.own_gpu_frac().unwrap_or(0.0) * 100.0,
+                    sn.psi_io,
+                    sn.disk_busy
+                );
+                self.stats = (0, now);
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.renderer.is_some() {
+            return;
+        }
+        let monitors: Vec<_> = el.available_monitors().collect();
+        if self.args.list_monitors {
+            for (i, m) in monitors.iter().enumerate() {
+                let p = m.position();
+                let s = m.size();
+                println!("{i}: {} {}x{} en +{}+{}", m.name().unwrap_or_default(), s.width, s.height, p.x, p.y);
+            }
+            el.exit();
+            return;
+        }
+        let chosen = match &self.args.monitor {
+            Some(want) => monitors
+                .iter()
+                .enumerate()
+                .find(|(i, m)| want.parse::<usize>().ok() == Some(*i) || m.name().is_some_and(|n| n.contains(want.as_str())))
+                .map(|(_, m)| m.clone()),
+            None => el.primary_monitor().or_else(|| monitors.first().cloned()),
+        };
+        // Match the monitor's refresh rate unless told otherwise.
+        let hz = chosen.as_ref().and_then(|m| m.refresh_rate_millihertz()).map(|mhz| (mhz as f64 / 1000.0).round() as u32);
+        self.fps = self.args.fps.or(hz).unwrap_or(60).max(1);
+        if self.args.stats {
+            eprintln!(
+                "monitor: {} · {} fps",
+                chosen.as_ref().and_then(|m| m.name()).unwrap_or_default(),
+                self.fps
+            );
+        }
+        let mut attrs = Window::default_attributes().with_title("ambiente");
+        if self.args.windowed {
+            attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(1280, 720));
+        } else {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(chosen.clone())));
+        }
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        window.set_cursor_visible(false);
+        // On X11 the NVIDIA driver vsyncs to a single output, by default the slowest one, so a
+        // 200 Hz monitor next to a 60 Hz one would run at 60. Point it at our monitor. This
+        // runs before any other thread exists, so changing the environment is safe.
+        if std::env::var_os("__GL_SYNC_DISPLAY_DEVICE").is_none()
+            && let Some(name) = chosen.as_ref().and_then(|m| m.name())
+        {
+            unsafe { std::env::set_var("__GL_SYNC_DISPLAY_DEVICE", name) };
+        }
+        let renderer = pollster::block_on(Renderer::new(window, el.owned_display_handle(), self.args.particles));
+        self.renderer = Some(renderer);
+        self.start_data();
+        self.last_frame = Instant::now();
+        self.next_frame = self.last_frame;
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) | Key::Character("q") => el.exit(),
+                    _ => {}
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::RedrawRequested => self.frame(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(r) = self.renderer.as_ref() else { return };
+        let period = Duration::from_secs_f64(1.0 / self.fps as f64);
+        let now = Instant::now();
+        if now >= self.next_frame {
+            r.window().request_redraw();
+            self.next_frame += period;
+            if self.next_frame < now {
+                self.next_frame = now + period;
+            }
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    }
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    let event_loop = EventLoop::new().expect("event loop");
+    let mut app = App {
+        args,
+        rx,
+        tx: Some(tx),
+        renderer: None,
+        scene: Scene::new(),
+        last_frame: Instant::now(),
+        next_frame: Instant::now(),
+        fps: 60,
+        stats: (0, Instant::now()),
+        clock_at: Instant::now(),
+    };
+    event_loop.run_app(&mut app).expect("run");
+}

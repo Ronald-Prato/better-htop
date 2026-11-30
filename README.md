@@ -1,6 +1,6 @@
 # better-htop
 
-A system monitor you can read from across the room (the binary is called `ambiente`). A GPU particle field changes colour, speed and turbulence with the machine's state, with three big numbers in the middle: CPU usage, temperature and free memory. Written in Rust with wgpu, for Linux.
+A system monitor you can read from across the room (the binary is called `ambiente`). A GPU particle field changes colour with the machine's state and its shape with the load, with three big numbers in the middle: CPU usage, temperature and free memory. Written in Rust with wgpu, for Linux.
 
 <img width="1296" alt="The four states of ambiente" src="https://github.com/user-attachments/assets/619c0303-8183-4134-97f9-e2c1de7a09d7" />
 
@@ -12,6 +12,15 @@ A system monitor you can read from across the room (the binary is called `ambien
 
 The state is the worst of CPU, temperature, memory, GPU and I/O pressure. Metrics come from `/proc`, `/sys` and NVML.
 
+The colour follows that state. The shape of the field follows the raw numbers, continuously:
+
+- **CPU load**: more particles, faster, more curl, shorter strokes and shorter trails. Calm draws long silky threads; load breaks them into quick dashes.
+- **Temperature** (50 °C → 90 °C): a second, finer noise octave adds eddies inside the streams, the swirls get tighter (the field zooms in around the centre), and the field changes shape faster.
+- **Memory in use**: more particles.
+- **I/O pressure**: a vortex that swallows particles.
+
+`--stats` prints these values every 5 seconds.
+
 ## Usage
 
 ```sh
@@ -20,6 +29,7 @@ cargo build --release
 ./target/release/ambiente --monitor DP-0       # another monitor (see --list-monitors)
 ./target/release/ambiente --demo critical      # sample data: calm | busy | strained | critical
 ./target/release/ambiente --brightness 1.4     # dimmer particles (default 2)
+./target/release/ambiente --particles 60000    # more particles at full load (default 40000)
 ./target/release/ambiente --help
 ```
 

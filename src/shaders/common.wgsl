@@ -9,13 +9,14 @@ struct Params {
     vortex: vec4<f32>,   // x, y, radius, strength (0 = off)
     noise_f: f32,
     seed: u32,
-    n_particles: u32,
+    n_particles: u32,    // how many particles move this frame (the rest wait, dead)
     alpha: f32,
     dt60: f32,           // frame time in 1/60 s units
     fade: f32,
     gain: f32,
     time: f32,
     palette: array<vec4<f32>, 3>,
+    chaos: vec4<f32>,    // x = turbulence (second octave), y = stroke length factor
 };
 
 struct Particle {

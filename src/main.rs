@@ -1,7 +1,8 @@
 //! ambiente: a distance-readable system monitor.
 //!
-//! A procedural flow field whose colour, speed and turbulence follow the machine's overall
-//! state, with three numbers in the middle: CPU %, temperature, free memory.
+//! A procedural flow field whose colour follows the machine's overall state and whose shape
+//! (particle count, speed, chaos, scale, stroke and trail length) follows CPU load, temperature
+//! and memory, with three numbers in the middle: CPU %, temperature, free memory.
 
 mod health;
 mod metrics;
@@ -31,7 +32,7 @@ USAGE: ambiente [options]
   --windowed             normal window instead of fullscreen
   --fps <n>              frames per second (default: the monitor's refresh rate)
   --stats                print the real fps every 5 s
-  --particles <n>        number of particles (default 30000)
+  --particles <n>        most particles (default 40000); how many move follows CPU and memory
   --interval <ms>        sampling interval (default 1000)
   --demo <state>         sample data: calm | busy | strained | critical
   --brightness <x>       particle brightness (default 2; 1 = dimmer)
@@ -56,7 +57,7 @@ fn parse_args() -> Result<Args, String> {
         windowed: false,
         fps: None,
         stats: false,
-        particles: 30_000,
+        particles: 40_000,
         interval: Duration::from_millis(1000),
         demo: None,
         brightness: 2.0,
@@ -122,6 +123,49 @@ fn demo_snapshot(level: Level) -> Snapshot {
     }
 }
 
+/// Maps CPU temperature to 0–1 for the field's shape. Wider than `health::temp_score`, so
+/// the field keeps moving across the normal range instead of only once the CPU runs hot.
+fn heat(t: f32) -> f32 {
+    ((t - 50.0) / 40.0).clamp(0.0, 1.0)
+}
+
+/// Shape of the flow field for a given load. The colour stays with the level (see `theme`);
+/// these follow the raw signals continuously so the field breathes with the machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Dynamics {
+    /// Share of the particle buffer that moves, 0–1.
+    density: f32,
+    /// Multiplies the level's speed.
+    speed: f32,
+    /// Added to the level's curl.
+    curl: f32,
+    /// Weight of the second, finer noise octave: eddies inside the streams.
+    turbulence: f32,
+    /// Multiplies the noise frequency: higher = smaller, tighter swirls.
+    scale: f32,
+    /// Multiplies how long each particle lives: long strokes when calm, dashes under load.
+    stroke: f32,
+    /// Share of the trails erased each frame at 60 Hz: lower = longer trails.
+    fade: f32,
+    /// Multiplies how fast the field itself changes shape.
+    morph: f32,
+}
+
+/// `load` is CPU busy, `heat` comes from [`heat`], `mem` is RAM in use; all 0–1.
+fn dynamics(load: f32, heat: f32, mem: f32) -> Dynamics {
+    let (load, heat, mem) = (load.clamp(0.0, 1.0), heat.clamp(0.0, 1.0), mem.clamp(0.0, 1.0));
+    Dynamics {
+        density: (0.35 + 0.5 * load + 0.15 * mem).min(1.0),
+        speed: 0.85 + 0.9 * load,
+        curl: 0.45 * load + 0.35 * heat,
+        turbulence: (0.1 + 0.55 * heat + 0.15 * load).min(1.0),
+        scale: 0.75 + 0.85 * heat,
+        stroke: 1.35 - 0.8 * load,
+        fade: 0.02 + 0.03 * load,
+        morph: 1.0 + 2.0 * heat,
+    }
+}
+
 /// Smoothed visual state, advanced every frame.
 struct Scene {
     hyst: Hysteresis,
@@ -136,6 +180,8 @@ struct Scene {
     speed: f32,
     curl: f32,
     cpu: f32,
+    heat: f32,
+    mem: f32,
     io: f32,
     vortex: f32,
 
@@ -159,6 +205,8 @@ impl Scene {
             speed: t.speed,
             curl: t.curl,
             cpu: 0.0,
+            heat: 0.0,
+            mem: 0.0,
             io: 0.0,
             vortex: 0.0,
             time: 0.0,
@@ -188,6 +236,9 @@ impl Scene {
         self.speed += (t.speed - self.speed) * k;
         self.curl += (t.curl - self.curl) * k;
         self.cpu += (self.snap.cpu_total / 100.0 - self.cpu) * ease(4.0);
+        // slower: the noise scale follows heat, and a fast change would look like a jump cut
+        self.heat += (self.snap.temp_c.map_or(0.0, heat) - self.heat) * ease(0.8);
+        self.mem += (self.snap.mem_used_pct / 100.0 - self.mem) * ease(1.0);
         let io = self.snap.io_pressure();
         self.io += (io / 100.0 - self.io) * ease(2.0);
         // the I/O vortex only forms once pressure is meaningful
@@ -199,14 +250,21 @@ impl Scene {
         let l = r.layout;
         let (w, h) = r.size();
         let dt60 = (dt * 60.0).min(4.0);
-        let speed = self.speed * (0.85 + 0.9 * self.cpu);
-        let curl = self.curl + 0.6 * self.cpu;
+        let d = dynamics(self.cpu, self.heat, self.mem);
+        let speed = self.speed * d.speed;
+        let curl = self.curl + d.curl;
         self.time += dt;
-        self.time_z += 0.0025 * speed * dt60;
+        self.time_z += 0.0025 * speed * d.morph * dt60;
         self.frame = self.frame.wrapping_add(1);
         let pal = |c: Rgb| [c[0], c[1], c[2], 1.0];
         let step = speed * 1.6 * l.s * dt60;
         let v = l.p(overlay::VORTEX[0], overlay::VORTEX[1]);
+        let max = r.max_particles;
+        let n = ((max as f32 * d.density).round() as u32).clamp(1, max);
+        // More particles read as a denser field, but not linearly brighter; and since the
+        // trails settle at about alpha / fade, longer trails get fainter strokes.
+        let density_norm = (n as f32).powf(0.7) * (max as f32).powf(0.3);
+        let alpha = self.alpha * 24_200.0 / density_norm * (d.fade / 0.028);
         FieldParams {
             res: [w as f32, h as f32],
             scale: l.s,
@@ -215,15 +273,16 @@ impl Scene {
             step,
             vortex: [v[0], v[1], overlay::VORTEX[2] * l.s, self.io * self.vortex],
             curl,
-            noise_f: 0.0016 / l.s,
+            noise_f: 0.0016 * d.scale / l.s,
             seed: self.frame,
-            n_particles: r.n_particles,
-            alpha: self.alpha * 11_000.0 / r.n_particles as f32 * 2.2,
+            n_particles: n,
+            alpha,
             dt60,
-            fade: 1.0 - (1.0 - 0.028f32).powf(dt60),
+            fade: 1.0 - (1.0 - d.fade).powf(dt60),
             gain: 1.0,
             time: self.time,
             palette: [pal(self.palette[0]), pal(self.palette[1]), pal(self.palette[2])],
+            chaos: [d.turbulence, d.stroke, 0.0, 0.0],
         }
     }
 
@@ -337,6 +396,19 @@ impl App {
             if secs >= 5.0 {
                 let sn = &self.scene.snap;
                 let (score, cause) = health::score(sn);
+                let sc = &self.scene;
+                let d = dynamics(sc.cpu, sc.heat, sc.mem);
+                eprintln!(
+                    "field: {:.0} particles · speed ×{:.2} · curl +{:.2} · turbulence {:.2} · scale ×{:.2} · strokes ×{:.2} · fade {:.3} · morph ×{:.2}",
+                    r.max_particles as f32 * d.density,
+                    d.speed,
+                    d.curl,
+                    d.turbulence,
+                    d.scale,
+                    d.stroke,
+                    d.fade,
+                    d.morph
+                );
                 eprintln!(
                     "{:.1} fps · {:?} (score {score:.0}, {cause:?}) · cpu {:.0} temp {:?} other gpu {:?} (own {:.0} %) psi_io {:.0} disk {:.1}",
                     self.stats.0 as f32 / secs,
@@ -525,4 +597,43 @@ fn main() {
         clock_at: Instant::now(),
     };
     event_loop.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_makes_the_field_denser_faster_and_choppier() {
+        let idle = dynamics(0.05, 0.0, 0.2);
+        let busy = dynamics(0.95, 0.0, 0.2);
+        assert!(busy.density > idle.density + 0.4);
+        assert!(busy.speed > idle.speed);
+        assert!(busy.stroke < idle.stroke, "shorter strokes under load");
+        assert!(busy.fade > idle.fade, "shorter trails under load");
+        assert!(busy.curl > idle.curl);
+    }
+
+    #[test]
+    fn heat_brings_chaos_and_tighter_swirls() {
+        let cool = dynamics(0.1, heat(45.0), 0.2);
+        let hot = dynamics(0.1, heat(88.0), 0.2);
+        assert!(hot.turbulence > cool.turbulence + 0.4);
+        assert!(hot.scale > cool.scale * 2.0);
+        assert!(hot.morph > cool.morph);
+    }
+
+    #[test]
+    fn memory_adds_particles() {
+        assert!(dynamics(0.1, 0.0, 0.9).density > dynamics(0.1, 0.0, 0.1).density);
+    }
+
+    #[test]
+    fn stays_in_range_at_the_extremes() {
+        for d in [dynamics(-1.0, -1.0, -1.0), dynamics(2.0, 2.0, 2.0)] {
+            assert!((0.35..=1.0).contains(&d.density));
+            assert!((0.0..=1.0).contains(&d.turbulence));
+            assert!(d.stroke > 0.5 && d.fade < 0.06);
+        }
+    }
 }

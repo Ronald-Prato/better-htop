@@ -63,7 +63,13 @@ fn rnd(s: ptr<function, u32>) -> f32 {
 
 // ---- the field ----
 fn vel(p: vec2<f32>) -> vec2<f32> {
-    let a = snoise(vec3<f32>(p * P.noise_f, P.time_z)) * TAU * P.curl;
+    // the noise scale changes with load, so measure from the centre: the field zooms in place
+    let q = (p - P.center) * P.noise_f;
+    var a = snoise(vec3<f32>(q, P.time_z)) * TAU * P.curl;
+    // chaos: a finer, faster octave bends the streams into eddies
+    if (P.chaos.x > 0.0) {
+        a += snoise(vec3<f32>(q * 3.3 + vec2<f32>(31.7, -12.9), P.time_z * 1.9 + 5.1)) * TAU * P.chaos.x;
+    }
     var v = vec2<f32>(cos(a), sin(a));
     // I/O vortex: tasks stuck waiting become particles spiralling into a sink
     if (P.vortex.w > 0.0) {
@@ -88,7 +94,12 @@ fn spawn(s: ptr<function, u32>) -> vec2<f32> {
 @compute @workgroup_size(256)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i >= P.n_particles) { return; }
+    if (i >= arrayLength(&parts)) { return; }
+    if (i >= P.n_particles) {
+        // resting: when it comes back it respawns somewhere new instead of jumping
+        parts[i].b.x = 0.0;
+        return;
+    }
     var s = pcg(i * 1664525u + P.seed * 1013904223u);
     var pt = parts[i];
     var pos = pt.a.xy;
@@ -98,7 +109,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // first frame or recycled: start somewhere new, with no trail
         pos = spawn(&s);
         parts[i].a = vec4<f32>(pos, pos);
-        parts[i].b = vec4<f32>(90.0 + rnd(&s) * 170.0, 0.0, 0.0, 0.0);
+        parts[i].b = vec4<f32>((90.0 + rnd(&s) * 170.0) * P.chaos.y, 0.0, 0.0, 0.0);
         return;
     }
 

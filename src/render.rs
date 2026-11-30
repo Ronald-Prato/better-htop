@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 use winit::window::Window;
 
-/// Must match `Params` in common.wgsl (128 bytes, std140-compatible).
+/// Must match `Params` in common.wgsl (144 bytes, std140-compatible).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FieldParams {
@@ -35,9 +35,11 @@ pub struct FieldParams {
     pub gain: f32,
     pub time: f32,
     pub palette: [[f32; 4]; 3],
+    /// x = turbulence (second noise octave), y = stroke length factor, zw unused.
+    pub chaos: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<FieldParams>() == 128);
+const _: () = assert!(std::mem::size_of::<FieldParams>() == 144);
 
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -234,7 +236,8 @@ pub struct Renderer {
     instance: wgpu::Instance,
 
     params_buf: wgpu::Buffer,
-    pub n_particles: u32,
+    /// Particles in the buffer; `FieldParams::n_particles` says how many of them move this frame.
+    pub max_particles: u32,
 
     sim_pipeline: wgpu::ComputePipeline,
     sim_bg: wgpu::BindGroup,
@@ -562,7 +565,7 @@ impl Renderer {
             config,
             instance,
             params_buf,
-            n_particles,
+            max_particles: n_particles,
             sim_pipeline,
             sim_bg,
             line_pipeline,
@@ -818,7 +821,7 @@ impl Renderer {
             });
             cp.set_pipeline(&self.sim_pipeline);
             cp.set_bind_group(0, &self.sim_bg, &[]);
-            cp.dispatch_workgroups(self.n_particles.div_ceil(256), 1, 1);
+            cp.dispatch_workgroups(self.max_particles.div_ceil(256), 1, 1);
         }
         {
             let load = if self.accum_clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
@@ -841,7 +844,7 @@ impl Renderer {
             rp.draw(0..3, 0..1);
             rp.set_pipeline(&self.line_pipeline);
             rp.set_bind_group(0, &self.line_bg, &[]);
-            rp.draw(0..self.n_particles * 2, 0..1);
+            rp.draw(0..params.n_particles.min(self.max_particles) * 2, 0..1);
         }
         if self.hud_dirty {
             self.hud_dirty = false;

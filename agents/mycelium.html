@@ -20,7 +20,7 @@
     box-shadow: 0 12px 32px #000a, 0 0 24px var(--dim); backdrop-filter: blur(6px);
   }
   .tt .top { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 15px; }
-  .tt .tag { color: var(--accent); font-size: 10px; letter-spacing: .13em; text-transform: uppercase; }
+  .tt .tag { color: var(--accent); font-size: 10px; letter-spacing: .13em; text-transform: uppercase; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tt .status { color: var(--accent); font-size: 12px; white-space: nowrap; }
   .tt .status::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 7px; vertical-align: 2px; box-shadow: 0 0 8px currentColor; }
   .tt .status.working::before { animation: beat 1.6s ease-in-out infinite; }
@@ -643,7 +643,7 @@ function fillTip(c) {
   const proj = (m.cwd || "").split("/").filter(Boolean).pop() || "";
   let sub, model, effort, start, end;
   if (c.agent === null) {
-    sub = [c.parent ? "spawned by " + colonyLabel(c.parent) : "", proj].filter(Boolean).join(" · ");
+    sub = c.parent ? "spawned by " + colonyLabel(c.parent) : "";
     model = (info.main || {}).model; effort = (info.main || {}).effort;
     start = m.started; end = m.alive ? Date.now() : m.deadAt;
   } else {
@@ -658,9 +658,9 @@ function fillTip(c) {
   const pips = Array.from({ length: 5 }, (_, i) => `<i class="${i < lvl ? "lit" : ""}"></i>`).join("");
   tipEl.innerHTML =
     `<div class="tt" style="--hue:${Math.round(c.hue)}">` +
-    `<div class="top"><span class="tag">${c.agent === null ? "agent" : "subagent"}</span><span class="status ${state[0]}">${state[1]}</span></div>` +
+    `<div class="top"><span class="tag">${esc(proj || (c.agent === null ? "agent" : "subagent"))}</span><span class="status ${state[0]}">${state[1]}</span></div>` +
     `<div class="title">${esc(colonyLabel(c))}</div>` +
-    `<div class="sub">${esc(sub)}</div>` +
+    (sub ? `<div class="sub">${esc(sub)}</div>` : "") +
     `<div class="details">` +
     `<span class="model">${CC_MARK}${esc(prettyModel(model))}</span>` +
     `<span><span class="pips">${pips}</span>${esc(EFFORT[effort] || effort || "—")}</span>` +

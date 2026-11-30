@@ -1,6 +1,6 @@
-# ambiente
+# better-htop
 
-Monitor de sistema para ver de lejos. Un campo de partículas en la GPU cambia de color, velocidad y turbulencia según el estado de la máquina, con tres cifras grandes en el centro: uso de CPU, temperatura y memoria libre. Está hecho en Rust con wgpu y funciona en Linux.
+Monitor de sistema para ver de lejos (el binario se llama `ambiente`). Un campo de partículas en la GPU cambia de color, velocidad y turbulencia según el estado de la máquina, con tres cifras grandes en el centro: uso de CPU, temperatura y memoria libre. Está hecho en Rust con wgpu y funciona en Linux.
 
 <img width="1296" alt="Los cuatro estados de ambiente" src="https://github.com/user-attachments/assets/e1fbbb81-5a6c-47c6-b831-aecbb574e1c6" />
 

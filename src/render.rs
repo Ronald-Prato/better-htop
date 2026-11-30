@@ -1,5 +1,7 @@
 //! GPU side: particle simulation (compute), trail accumulation (HDR texture),
-//! composite to screen, glowing HUD strokes and text.
+//! composite to screen, glowing HUD strokes, and a floating text layer: text and icons are
+//! drawn into their own texture (and blurred into a glow) only when they change; the composite
+//! pass warps and glows it every frame for a few texture reads.
 
 use crate::overlay::{self, Geometry, Layout, Vert};
 use crate::theme::Rgb;
@@ -38,14 +40,15 @@ pub struct FieldParams {
 const _: () = assert!(std::mem::size_of::<FieldParams>() == 128);
 
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const PARTICLE_BYTES: u64 = 32;
 const VERT_BYTES: u64 = std::mem::size_of::<Vert>() as u64;
 /// The three numbers, centred on the screen (design space).
 const LABEL_SIZE: f32 = 150.0;
 const LABEL_TOP: f32 = 540.0 - LABEL_SIZE * 0.5;
 /// Local date and time, centred at the top (design space).
-const CLOCK_SIZE: f32 = 40.0;
-const CLOCK_TOP: f32 = 150.0;
+const CLOCK_SIZE: f32 = 60.0;
+const CLOCK_TOP: f32 = 140.0;
 /// Index of the clock in `Renderer::labels`, after the three numbers.
 pub const CLOCK: usize = 3;
 const OXANIUM: &[u8] = include_bytes!("../assets/fonts/Oxanium.ttf");
@@ -185,6 +188,36 @@ impl GpuTimer {
     }
 }
 
+/// A render pass that clears `view` to transparent.
+fn clear_pass<'a>(enc: &'a mut wgpu::CommandEncoder, label: &str, view: &'a wgpu::TextureView) -> wgpu::RenderPass<'a> {
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Size-dependent render targets and the bind groups that read them.
+struct Targets {
+    accum: wgpu::TextureView,
+    /// Text + icons at full resolution, premultiplied, cleared to transparent.
+    hud: wgpu::TextureView,
+    /// Quarter-resolution glow: horizontal pass into `glow_a`, vertical into `glow_b`.
+    glow_a: wgpu::TextureView,
+    glow_b: wgpu::TextureView,
+    composite_bg1: wgpu::BindGroup,
+    blur_h_bg: wgpu::BindGroup,
+    blur_v_bg: wgpu::BindGroup,
+}
+
 struct Text {
     font_system: FontSystem,
     swash: SwashCache,
@@ -211,9 +244,13 @@ pub struct Renderer {
     fade_bg: wgpu::BindGroup,
     composite_pipeline: wgpu::RenderPipeline,
     composite_bg0: wgpu::BindGroup,
-    composite_bg1: wgpu::BindGroup,
-    accum_view: wgpu::TextureView,
+    blur_h_pipeline: wgpu::RenderPipeline,
+    blur_v_pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    targets: Targets,
     accum_clear: bool,
+    /// The HUD layer and its glow must be redrawn this frame.
+    hud_dirty: bool,
 
     overlay_pipeline: wgpu::RenderPipeline,
     screen_buf: wgpu::Buffer,
@@ -221,6 +258,8 @@ pub struct Renderer {
     overlay_vbuf: wgpu::Buffer,
     overlay_cap: u64,
     static_geo: Geometry,
+    /// Vertices of `static_geo` drawn straight to the screen; the rest are icons in the HUD layer.
+    frame_verts: u32,
 
     pub layout: Layout,
     text: Text,
@@ -286,6 +325,10 @@ impl Renderer {
         let draw_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("draw"),
             source: wgpu::ShaderSource::Wgsl(draw_src.into()),
+        });
+        let glow_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("glow"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/glow.wgsl").into()),
         });
         let overlay_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay"),
@@ -402,8 +445,49 @@ impl Renderer {
         };
         let fade_bg = params_only(&fade_pipeline);
         let composite_bg0 = params_only(&composite_pipeline);
-        let accum_view = Self::make_accum(&device, config.width, config.height);
-        let composite_bg1 = Self::accum_bind_group(&device, &composite_pipeline, &accum_view);
+        let blur_pipeline = |fs: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &glow_mod,
+                    entry_point: Some("vs_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &glow_mod,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: GLOW_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let blur_h_pipeline = blur_pipeline("fs_blur_h");
+        let blur_v_pipeline = blur_pipeline("fs_blur_v");
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let targets = Self::make_targets(
+            &device,
+            config.width,
+            config.height,
+            format,
+            &sampler,
+            [&composite_pipeline, &blur_h_pipeline, &blur_v_pipeline],
+        );
 
         let screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("screen"),
@@ -487,15 +571,19 @@ impl Renderer {
             fade_bg,
             composite_pipeline,
             composite_bg0,
-            composite_bg1,
-            accum_view,
+            blur_h_pipeline,
+            blur_v_pipeline,
+            sampler,
+            targets,
             accum_clear: true,
+            hud_dirty: true,
             overlay_pipeline,
             screen_buf,
             overlay_bg,
             overlay_vbuf,
             overlay_cap,
             static_geo: Geometry::default(),
+            frame_verts: 0,
             layout: Layout::new(1920.0, 1080.0),
             text: Text { font_system, swash: SwashCache::new(), viewport, atlas, renderer },
             timer: None,
@@ -513,27 +601,57 @@ impl Renderer {
         self.timer.as_ref().map(|t| t.frac)
     }
 
-    fn make_accum(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+    fn make_target(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::TextureView {
         device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("accum"),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                label: Some(label),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: ACCUM_FORMAT,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
             .create_view(&wgpu::TextureViewDescriptor::default())
     }
 
-    fn accum_bind_group(device: &wgpu::Device, p: &wgpu::RenderPipeline, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("accum"),
-            layout: &p.get_bind_group_layout(1),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }],
-        })
+    /// `pipes`: composite, horizontal blur, vertical blur.
+    fn make_targets(
+        device: &wgpu::Device,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        sampler: &wgpu::Sampler,
+        pipes: [&wgpu::RenderPipeline; 3],
+    ) -> Targets {
+        let accum = Self::make_target(device, "accum", w, h, ACCUM_FORMAT);
+        let hud = Self::make_target(device, "hud", w, h, format);
+        let glow_a = Self::make_target(device, "glow a", w / 4, h / 4, GLOW_FORMAT);
+        let glow_b = Self::make_target(device, "glow b", w / 4, h / 4, GLOW_FORMAT);
+        let composite_bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite inputs"),
+            layout: &pipes[0].get_bind_group_layout(1),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&accum) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hud) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&glow_b) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        let blur_bg = |p: &wgpu::RenderPipeline, src: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blur"),
+                layout: &p.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
+        };
+        let blur_h_bg = blur_bg(pipes[1], &hud);
+        let blur_v_bg = blur_bg(pipes[2], &glow_a);
+        Targets { accum, hud, glow_a, glow_b, composite_bg1, blur_h_bg, blur_v_bg }
     }
 
     fn make_vbuf(device: &wgpu::Device, verts: u64) -> wgpu::Buffer {
@@ -560,8 +678,14 @@ impl Renderer {
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
-        self.accum_view = Self::make_accum(&self.device, w, h);
-        self.composite_bg1 = Self::accum_bind_group(&self.device, &self.composite_pipeline, &self.accum_view);
+        self.targets = Self::make_targets(
+            &self.device,
+            w,
+            h,
+            self.config.format,
+            &self.sampler,
+            [&self.composite_pipeline, &self.blur_h_pipeline, &self.blur_v_pipeline],
+        );
         self.accum_clear = true;
         self.on_resize();
     }
@@ -571,7 +695,7 @@ impl Renderer {
         self.layout = Layout::new(w, h);
         self.queue.write_buffer(&self.screen_buf, 0, bytemuck::cast_slice(&[w, h, 0.0, 0.0]));
         self.static_geo.clear();
-        overlay::build_static(&mut self.static_geo, &self.layout);
+        self.frame_verts = overlay::build_static(&mut self.static_geo, &self.layout) as u32;
         self.ensure_vbuf(self.static_geo.verts.len() as u64);
         self.queue.write_buffer(&self.overlay_vbuf, 0, bytemuck::cast_slice(&self.static_geo.verts));
         for l in &mut self.labels {
@@ -628,6 +752,32 @@ impl Renderer {
         atlas.trim();
     }
 
+    /// Redraws the floating layer (icons + text) and its glow. Only when something in it changed.
+    fn encode_hud(&self, enc: &mut wgpu::CommandEncoder) {
+        {
+            let mut rp = clear_pass(enc, "hud", &self.targets.hud);
+            let n = self.static_geo.verts.len() as u32;
+            if n > self.frame_verts {
+                rp.set_pipeline(&self.overlay_pipeline);
+                rp.set_bind_group(0, &self.overlay_bg, &[]);
+                rp.set_vertex_buffer(0, self.overlay_vbuf.slice(..));
+                rp.draw(self.frame_verts..n, 0..1);
+            }
+            if let Err(e) = self.text.renderer.render(&self.text.atlas, &self.text.viewport, &mut rp) {
+                eprintln!("text render: {e}");
+            }
+        }
+        for (label, pipe, bg, view) in [
+            ("glow h", &self.blur_h_pipeline, &self.targets.blur_h_bg, &self.targets.glow_a),
+            ("glow v", &self.blur_v_pipeline, &self.targets.blur_v_bg, &self.targets.glow_b),
+        ] {
+            let mut rp = clear_pass(enc, label, view);
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+    }
+
     pub fn render(&mut self, params: &FieldParams) {
         if let Some(t) = self.timer.as_mut() {
             let _ = self.device.poll(wgpu::PollType::Poll);
@@ -637,6 +787,7 @@ impl Renderer {
         if self.text_dirty {
             self.prepare_text();
             self.text_dirty = false;
+            self.hud_dirty = true;
         }
 
         let frame = match self.surface.get_current_texture() {
@@ -675,7 +826,7 @@ impl Renderer {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("trails"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.accum_view,
+                    view: &self.targets.accum,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
@@ -691,6 +842,10 @@ impl Renderer {
             rp.set_pipeline(&self.line_pipeline);
             rp.set_bind_group(0, &self.line_bg, &[]);
             rp.draw(0..self.n_particles * 2, 0..1);
+        }
+        if self.hud_dirty {
+            self.hud_dirty = false;
+            self.encode_hud(&mut enc);
         }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -712,18 +867,14 @@ impl Renderer {
             });
             rp.set_pipeline(&self.composite_pipeline);
             rp.set_bind_group(0, &self.composite_bg0, &[]);
-            rp.set_bind_group(1, &self.composite_bg1, &[]);
+            rp.set_bind_group(1, &self.targets.composite_bg1, &[]);
             rp.draw(0..3, 0..1);
 
-            let n = self.static_geo.verts.len() as u32;
-            if n > 0 {
+            if self.frame_verts > 0 {
                 rp.set_pipeline(&self.overlay_pipeline);
                 rp.set_bind_group(0, &self.overlay_bg, &[]);
                 rp.set_vertex_buffer(0, self.overlay_vbuf.slice(..));
-                rp.draw(0..n, 0..1);
-            }
-            if let Err(e) = self.text.renderer.render(&self.text.atlas, &self.text.viewport, &mut rp) {
-                eprintln!("text render: {e}");
+                rp.draw(0..self.frame_verts, 0..1);
             }
         }
         let readback = self.timer.as_ref().filter(|t| t.wants_readback());

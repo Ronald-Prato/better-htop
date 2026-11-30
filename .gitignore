@@ -1,3 +1,4 @@
 design/**/*.png
 design/**/*.jpg
 target/
+__pycache__/

@@ -22,19 +22,20 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-const HELP: &str = "ambiente: monitor de sistema para ver de lejos
+const HELP: &str = "ambiente: a system monitor you can read from across the room
 
-USO: ambiente [opciones]
+USAGE: ambiente [options]
 
-  --monitor <nombre|n>   monitor donde mostrarse (por defecto, el principal)
-  --list-monitors        lista los monitores y sale
-  --windowed             ventana normal en vez de pantalla completa
-  --fps <n>              cuadros por segundo (por defecto, la frecuencia del monitor)
-  --stats                imprime los fps reales cada 5 s
-  --particles <n>        número de partículas (por defecto 30000)
-  --interval <ms>        intervalo de muestreo (por defecto 1000)
-  --demo <estado>        datos de ejemplo: calm | busy | strained | critical
-  Esc o q                salir";
+  --monitor <name|n>     monitor to show on (default: the primary one)
+  --list-monitors        list the monitors and exit
+  --windowed             normal window instead of fullscreen
+  --fps <n>              frames per second (default: the monitor's refresh rate)
+  --stats                print the real fps every 5 s
+  --particles <n>        number of particles (default 30000)
+  --interval <ms>        sampling interval (default 1000)
+  --demo <state>         sample data: calm | busy | strained | critical
+  --brightness <x>       particle brightness (default 2; 1 = dimmer)
+  Esc or q               quit";
 
 struct Args {
     monitor: Option<String>,
@@ -45,6 +46,7 @@ struct Args {
     particles: u32,
     interval: Duration,
     demo: Option<Level>,
+    brightness: f32,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,23 +59,28 @@ fn parse_args() -> Result<Args, String> {
         particles: 30_000,
         interval: Duration::from_millis(1000),
         demo: None,
+        brightness: 2.0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
-        let mut val = |name: &str| it.next().ok_or(format!("falta el valor de {name}"));
+        let mut val = |name: &str| it.next().ok_or(format!("missing value for {name}"));
         match arg.as_str() {
             "--monitor" => a.monitor = Some(val("--monitor")?),
             "--list-monitors" => a.list_monitors = true,
             "--windowed" => a.windowed = true,
-            "--fps" => a.fps = Some(val("--fps")?.parse::<u32>().map_err(|_| "--fps debe ser un número")?.max(1)),
+            "--fps" => a.fps = Some(val("--fps")?.parse::<u32>().map_err(|_| "--fps must be a number")?.max(1)),
             "--stats" => a.stats = true,
             "--particles" => {
-                a.particles = val("--particles")?.parse().map_err(|_| "--particles debe ser un número")?;
+                a.particles = val("--particles")?.parse().map_err(|_| "--particles must be a number")?;
                 a.particles = a.particles.clamp(1_000, 2_000_000);
             }
             "--interval" => {
-                let ms: u64 = val("--interval")?.parse().map_err(|_| "--interval debe ser un número")?;
+                let ms: u64 = val("--interval")?.parse().map_err(|_| "--interval must be a number")?;
                 a.interval = Duration::from_millis(ms.max(100));
+            }
+            "--brightness" => {
+                a.brightness = val("--brightness")?.parse().map_err(|_| "--brightness must be a number")?;
+                a.brightness = a.brightness.clamp(0.2, 8.0);
             }
             "--demo" => {
                 a.demo = Some(match val("--demo")?.as_str() {
@@ -81,14 +88,14 @@ fn parse_args() -> Result<Args, String> {
                     "busy" => Level::Busy,
                     "strained" => Level::Strained,
                     "critical" => Level::Critical,
-                    other => return Err(format!("estado desconocido: {other}")),
+                    other => return Err(format!("unknown state: {other}")),
                 })
             }
             "-h" | "--help" => {
                 println!("{HELP}");
                 std::process::exit(0);
             }
-            other => return Err(format!("opción desconocida: {other}\n\n{HELP}")),
+            other => return Err(format!("unknown option: {other}\n\n{HELP}")),
         }
     }
     Ok(a)
@@ -211,7 +218,7 @@ impl Scene {
             noise_f: 0.0016 / l.s,
             seed: self.frame,
             n_particles: r.n_particles,
-            alpha: self.alpha * 11_000.0 / r.n_particles as f32 * 2.2 * step.clamp(0.05, 1.0).sqrt(),
+            alpha: self.alpha * 11_000.0 / r.n_particles as f32 * 2.2,
             dt60,
             fade: 1.0 - (1.0 - 0.028f32).powf(dt60),
             gain: 1.0,
@@ -293,7 +300,7 @@ impl App {
                 }
             });
         } else if let Err(e) = metrics::spawn(self.args.interval, tx) {
-            eprintln!("no se pudieron leer las métricas: {e}");
+            eprintln!("could not read the metrics: {e}");
             std::process::exit(1);
         }
     }
@@ -321,7 +328,8 @@ impl App {
                 r.mark_text_dirty();
             }
         }
-        let params = self.scene.params(r, dt);
+        let mut params = self.scene.params(r, dt);
+        params.gain = self.args.brightness;
         r.render(&params);
         if self.args.stats {
             self.stats.0 += 1;
@@ -330,7 +338,7 @@ impl App {
                 let sn = &self.scene.snap;
                 let (score, cause) = health::score(sn);
                 eprintln!(
-                    "{:.1} fps · {:?} (puntaje {score:.0}, {cause:?}) · cpu {:.0} temp {:?} gpu ajena {:?} (propia {:.0} %) psi_io {:.0} disco {:.1}",
+                    "{:.1} fps · {:?} (score {score:.0}, {cause:?}) · cpu {:.0} temp {:?} other gpu {:?} (own {:.0} %) psi_io {:.0} disk {:.1}",
                     self.stats.0 as f32 / secs,
                     self.scene.level,
                     sn.cpu_total,
@@ -356,7 +364,7 @@ impl ApplicationHandler for App {
             for (i, m) in monitors.iter().enumerate() {
                 let p = m.position();
                 let s = m.size();
-                println!("{i}: {} {}x{} en +{}+{}", m.name().unwrap_or_default(), s.width, s.height, p.x, p.y);
+                println!("{i}: {} {}x{} at +{}+{}", m.name().unwrap_or_default(), s.width, s.height, p.x, p.y);
             }
             el.exit();
             return;
@@ -436,6 +444,54 @@ impl ApplicationHandler for App {
     }
 }
 
+/// When launched without a display (SSH, a service, an IDE terminal), point at the graphical
+/// session already running on this machine, so the window opens on its monitor.
+#[cfg(target_os = "linux")]
+fn attach_to_local_desktop() {
+    use std::env;
+    use std::path::{Path, PathBuf};
+    let set = |k: &str| env::var_os(k).is_some_and(|v| !v.is_empty());
+    if set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET") || set("DISPLAY") {
+        return;
+    }
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc_getuid() })));
+    let first = |dir: &Path, prefix: &str| -> Option<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(prefix) && !n.ends_with(".lock"))
+            .collect();
+        names.sort();
+        names.into_iter().next()
+    };
+    // Safety: called at the top of main, before any other thread exists.
+    if let Some(sock) = first(&runtime, "wayland-") {
+        unsafe { env::set_var("WAYLAND_DISPLAY", &sock) };
+        eprintln!("ambiente: no display in the environment; using WAYLAND_DISPLAY={sock}");
+    } else if let Some(x) = first(Path::new("/tmp/.X11-unix"), "X") {
+        let display = format!(":{}", &x[1..]);
+        unsafe { env::set_var("DISPLAY", &display) };
+        if !set("XAUTHORITY") {
+            let gdm = runtime.join("gdm/Xauthority");
+            if gdm.exists() {
+                unsafe { env::set_var("XAUTHORITY", gdm) };
+            }
+        }
+        eprintln!("ambiente: no display in the environment; using DISPLAY={display}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_to_local_desktop() {}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -444,8 +500,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    attach_to_local_desktop();
     let (tx, rx) = mpsc::channel();
-    let event_loop = EventLoop::new().expect("event loop");
+    let event_loop = match EventLoop::new() {
+        Ok(el) => el,
+        Err(e) => {
+            eprintln!(
+                "ambiente: no display to connect to ({e}).\n\
+                 Run it from a desktop terminal, or name the display: DISPLAY=:1 ambiente"
+            );
+            std::process::exit(1);
+        }
+    };
     let mut app = App {
         args,
         rx,

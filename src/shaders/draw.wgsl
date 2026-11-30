@@ -1,6 +1,10 @@
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> parts: array<Particle>;
 @group(1) @binding(0) var accum: texture_2d<f32>;
+// floating HUD layer (text + icons, premultiplied) and its quarter-res glow
+@group(1) @binding(1) var hud: texture_2d<f32>;
+@group(1) @binding(2) var glow: texture_2d<f32>;
+@group(1) @binding(3) var samp: sampler;
 
 fn to_clip(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(p.x / P.res.x * 2.0 - 1.0, 1.0 - p.y / P.res.y * 2.0, 0.0, 1.0);
@@ -60,5 +64,28 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // gentle edge vignette
     let uv = frag.xy / P.res - 0.5;
     c *= 1.0 - dot(uv, uv) * 0.35;
+
+    // HUD layer, only inside the band that holds the clock, icons and numbers (plus glow)
+    let d = (frag.xy - P.center) / P.scale;
+    if (abs(d.x) < 900.0 && d.y > -470.0 && d.y < 170.0) {
+        // slow domain warp, a few sines in design px: the text drifts like it floats
+        let q = d;
+        let t = P.time;
+        let warp = vec2<f32>(
+            sin(q.y * 0.021 + t * 1.10) + 0.55 * sin(q.y * 0.043 + q.x * 0.009 - t * 1.70),
+            sin(q.x * 0.016 + t * 0.90) + 0.55 * sin(q.x * 0.037 - q.y * 0.011 + t * 1.45)
+                + 0.8 * sin(q.x * 0.0021 + t * 0.55)
+        ) * (2.4 * P.scale);
+        let h = textureSampleLevel(hud, samp, (frag.xy + warp) / P.res, 0.0);
+        // the glow lags a bit behind the letters
+        let g0 = textureSampleLevel(glow, samp, (frag.xy + warp * 1.7) / P.res, 0.0).rgb;
+        // soft-saturating gain: a wide halo that never burns out
+        let pulse = 0.88 + 0.12 * sin(t * 0.8);
+        let g = (vec3<f32>(1.0) - exp(-g0 * 5.0 * pulse)) * 0.55;
+        let tint = dot(g, vec3<f32>(0.3, 0.5, 0.2)) * P.palette[0].rgb * 1.4;
+        c += mix(g, tint, 0.45);
+        // text was blended onto a clear layer: colour is premultiplied, alpha is coverage²
+        c = c * (1.0 - sqrt(h.a)) + h.rgb;
+    }
     return vec4<f32>(c, 1.0);
 }

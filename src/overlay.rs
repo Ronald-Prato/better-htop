@@ -103,8 +103,10 @@ impl Geometry {
     }
 }
 
-/// The HUD never changes unless the window is resized.
-pub fn build_static(g: &mut Geometry, l: &Layout) {
+/// The HUD never changes unless the window is resized. Returns how many vertices belong to
+/// the frame (brackets and separators, drawn straight to the screen); the icons after them go
+/// into the floating HUD layer with the text.
+pub fn build_static(g: &mut Geometry, l: &Layout) -> usize {
     let hair = Stroke::hair(0.16, l.s.max(1.0));
     // corner brackets
     let (i, k) = (48.0, 34.0);
@@ -115,12 +117,14 @@ pub fn build_static(g: &mut Geometry, l: &Layout) {
     for x in [700.0, 1220.0] {
         g.line(l.p(x, 490.0), l.p(x, 590.0), &hair);
     }
+    let frame = g.verts.len();
     // what each number is: chip, thermometer, memory module
     let ink = Stroke::hair(0.55, (2.8 * l.s).max(1.0));
     let mut ic = Icons { g, l, st: &ink, y: ICON_Y, k: ICON_SCALE };
     ic.cpu(440.0);
     ic.thermometer(960.0);
     ic.ram(1480.0);
+    frame
 }
 
 /// Vertical centre of the icons, above the numbers (design space).

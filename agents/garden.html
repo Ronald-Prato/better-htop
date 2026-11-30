@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<title>Garden</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060a12; overflow: hidden; cursor: none; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// ---------- utilities ----------
+const TAU = Math.PI * 2, UP = -Math.PI / 2;
+function hash(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const hsl = (h, s, l, a = 1) => `hsla(${((h % 360) + 360) % 360},${s}%,${l}%,${a})`;
+
+function category(tool) {
+  if (!tool) return "other";
+  const t = tool.toLowerCase();
+  if (/^(read|grep|glob|ls|webfetch|websearch|notebookread)$/.test(t) || /(__get_|__list|__read|__search|__find|__query|_snapshot|thread_read)/.test(t)) return "explore";
+  if (/^(edit|write|multiedit|notebookedit)$/.test(t) || /(__update|__create|__insert|__set)/.test(t)) return "edit";
+  if (/^(bash|monitor|powershell)$/.test(t) || /background_wait/.test(t)) return "bash";
+  if (/^(agent|task|workflow)$/.test(t) || /(delegate_task|thread_launch|create_threads)/.test(t)) return "spawn";
+  return "other";
+}
+
+// ---------- canvas and background ----------
+const cv = document.getElementById("c"), ctx = cv.getContext("2d", { alpha: false });
+const bg = document.createElement("canvas"), bgx = bg.getContext("2d");
+let W = 0, H = 0, GROUND = 0;
+function drawBg() {
+  bg.width = W; bg.height = H;
+  const g = bgx.createLinearGradient(0, 0, 0, GROUND);
+  g.addColorStop(0, "#04060d"); g.addColorStop(1, "#0b1322");
+  bgx.fillStyle = g; bgx.fillRect(0, 0, W, GROUND);
+  const r = rng(7);
+  for (let i = 0; i < 160; i++) {
+    bgx.fillStyle = `rgba(200,215,255,${0.05 + r() * 0.25})`;
+    const s = r() < 0.9 ? 1 : 2; bgx.fillRect(r() * W, r() * GROUND * 0.8, s, s);
+  }
+  const s = bgx.createLinearGradient(0, GROUND, 0, H);
+  s.addColorStop(0, "#14110c"); s.addColorStop(1, "#07060a");
+  bgx.fillStyle = s; bgx.fillRect(0, GROUND, W, H - GROUND);
+  bgx.fillStyle = "rgba(120,140,110,0.25)"; bgx.fillRect(0, GROUND, W, 1);
+}
+function resize() {
+  W = cv.width = innerWidth; H = cv.height = innerHeight; GROUND = H - 120;
+  drawBg(); layout();
+}
+
+// ---------- plants ----------
+const MAXSEG = 900;
+const plants = new Map();
+const particles = [];
+
+class Plant {
+  constructor(meta) {
+    this.id = meta.id; this.meta = meta;
+    const h = hash(meta.id), r = rng(h);
+    this.sp = {
+      stemHue: 85 + r() * 60, leafHue: 85 + r() * 70, flowerHue: r() * 360,
+      branchAng: 0.35 + r() * 0.5, curl: (r() - 0.5) * 0.09, jitter: 0.18 + r() * 0.32,
+      baseLen: 12 + r() * 9, petals: 4 + Math.floor(r() * 4), leafLen: 10 + r() * 8,
+      leafWidth: 0.25 + r() * 0.2, branchProb: 0.09 + r() * 0.1, flowerSize: 4 + r() * 3,
+    };
+    this.rng = rng(h ^ 0x9e3779b9);
+    this.phase = r() * TAU; this.swayF = 0.35 + r() * 0.3;
+    this.growers = new Map();
+    this.segs = []; this.leaves = []; this.flowers = []; this.berries = []; this.thorns = [];
+    this.lastT = 0; this.lastDesc = ""; this.lastGrow = null; this.lastLive = 0;
+    this.cv = document.createElement("canvas"); this.cx = this.cv.getContext("2d");
+    this.dirty = true; this.scale = 1; this.ox = 0; this.oy = 0; this.x = 0; this.bx = 0; this.sway = 0;
+    this.grower(null);
+  }
+  grower(agent) {
+    let g = this.growers.get(agent);
+    if (g) return g;
+    const sp = this.sp;
+    if (agent === null) {
+      g = { stemHue: sp.stemHue, leafHue: sp.leafHue, flowerHue: sp.flowerHue, side: 1, segs: [],
+            tips: [{ x: 0, y: 0, ang: UP, depth: 0, w: 5 }] };
+    } else {
+      const main = this.growers.get(null);
+      const base = this.segs.length ? this.segs[this.segs.length - 1] : null;
+      const shift = 50 + (hash(agent) % 200);
+      const dir = this.rng() < 0.5 ? -1 : 1;
+      const tip = base
+        ? { x: base.x2, y: base.y2, ang: base.ang + dir * sp.branchAng * 1.3, depth: base.depth, w: Math.max(1, base.w * 0.75) }
+        : { x: 0, y: 0, ang: UP + dir * 0.4, depth: 0, w: 3 };
+      g = { stemHue: sp.stemHue + shift * 0.15, leafHue: sp.leafHue + shift * 0.4, flowerHue: sp.flowerHue + shift,
+            side: dir, segs: [], tips: [tip], sub: true };
+      void main;
+    }
+    this.growers.set(agent, g);
+    return g;
+  }
+  apply(ev, live) {
+    const g = this.grower(ev.a || null), r = this.rng, sp = this.sp;
+    const gap = this.lastT ? Math.max(0, ev.t - this.lastT) / 1000 : 5;
+    this.lastT = Math.max(this.lastT, ev.t);
+    if (live) this.lastLive = performance.now();
+    if (ev.k === "text") {
+      if (live && this.lastGrow) spawnPollen(this, this.lastGrow);
+      return;
+    }
+    if (ev.k === "err") {
+      const leaf = [...this.leaves].reverse().find(l => l.g === g && !l.dry) || [...this.flowers].reverse().find(f => f.g === g && !f.dry);
+      if (leaf) { leaf.dry = true; this.dirty = true; if (live) spawnFall(this, leaf); }
+      return;
+    }
+    if (ev.k === "prompt") {
+      if (g.segs.length > 3) {
+        const s = g.segs[Math.floor(r() * Math.min(g.segs.length, 1 + g.segs.length * 0.35))];
+        g.side = -g.side;
+        g.tips.push({ x: s.x2, y: s.y2, ang: s.ang + g.side * sp.branchAng * 1.4, depth: s.depth + 1, w: Math.max(1, s.w * 0.8) });
+        if (g.tips.length > 6) g.tips.shift();
+      }
+      return;
+    }
+    // ---- tool call ----
+    this.lastDesc = ev.d || ev.tool || "";
+    const cat = category(ev.tool);
+    let x2, y2, a;
+    if (this.segs.length >= MAXSEG) {
+      const s = this.segs[Math.floor(r() * this.segs.length)];
+      x2 = s.x2; y2 = s.y2; a = s.ang;
+    } else {
+      const ti = r() < 0.62 ? g.tips.length - 1 : Math.floor(r() * g.tips.length);
+      const tip = g.tips[ti];
+      const gf = clamp(0.6 + Math.log10(1 + gap) / 2, 0.6, 1.7);
+      const len = sp.baseLen * Math.max(0.32, Math.pow(0.985, tip.depth)) * gf * (g.sub ? 0.8 : 1);
+      a = tip.ang + sp.curl + (r() - 0.5) * sp.jitter * (cat === "bash" ? 1.8 : 1);
+      a += (UP - a) * 0.07;
+      x2 = tip.x + Math.cos(a) * len; y2 = Math.min(-2, tip.y + Math.sin(a) * len);
+      const seg = { x1: tip.x, y1: tip.y, x2, y2, ang: a, w: tip.w, depth: tip.depth, hue: g.stemHue, woody: cat === "bash", g, idx: g.segs.length };
+      this.segs.push(seg); g.segs.push(seg);
+      tip.x = x2; tip.y = y2; tip.ang = a; tip.depth++; tip.w = Math.max(0.7, tip.w * 0.968);
+      g.tips.splice(ti, 1); g.tips.push(tip);
+      if (cat === "spawn" || r() < sp.branchProb) {
+        g.side = -g.side;
+        g.tips.push({ x: x2, y: y2, ang: a + g.side * sp.branchAng * (cat === "spawn" ? 1.3 : 1), depth: tip.depth, w: Math.max(0.8, tip.w * 0.8) });
+        if (g.tips.length > 6) g.tips.shift();
+      }
+    }
+    const now = performance.now();
+    if (cat === "explore") {
+      g.side = -g.side;
+      this.leaves.push({ g, x: x2, y: y2, ang: a + g.side * (0.8 + r() * 0.5), size: sp.leafLen * (0.75 + r() * 0.5), hue: g.leafHue + (r() - 0.5) * 16 });
+    } else if (cat === "edit") {
+      this.flowers.push({ g, x: x2, y: y2, ang: r() * TAU, size: sp.flowerSize * (0.8 + r() * 0.5), hue: g.flowerHue + (r() - 0.5) * 24, born: live ? now : -1e9 });
+    } else if (cat === "bash") {
+      const side = r() < 0.5 ? -1 : 1;
+      this.thorns.push({ x: x2, y: y2, ang: a + side * 1.2, len: 3 + r() * 3 });
+      if (r() < 0.75) this.leaves.push({ g, x: x2, y: y2, ang: a - side * (0.9 + r() * 0.5), size: sp.leafLen * (0.45 + r() * 0.3), hue: g.leafHue - 25 + (r() - 0.5) * 16, small: true });
+    } else {
+      if (cat === "other") {
+        const off = (r() - 0.5) * 6;
+        this.berries.push({ g, x: x2 + off, y: y2 - Math.abs(off) * 0.3, r: 1.8 + r() * 1.6, hue: g.flowerHue + 160 });
+      }
+      g.side = -g.side;
+      this.leaves.push({ g, x: x2, y: y2, ang: a + g.side * (0.8 + r() * 0.5), size: sp.leafLen * (0.6 + r() * 0.4), hue: g.leafHue + (r() - 0.5) * 16 });
+    }
+    this.lastGrow = { x: x2, y: y2, t: now };
+    this.dirty = true;
+  }
+  bounds() {
+    let minX = -10, maxX = 10, minY = -30;
+    for (const s of this.segs) { if (s.x2 < minX) minX = s.x2; if (s.x2 > maxX) maxX = s.x2; if (s.y2 < minY) minY = s.y2; }
+    const pad = this.sp.leafLen * 1.3;
+    return { minX: minX - pad, maxX: maxX + pad, minY: minY - pad };
+  }
+  bake(slotW) {
+    const b = this.bounds();
+    const bw = b.maxX - b.minX, bh = -b.minY + 6;
+    this.scale = Math.min(1.8, (slotW * 0.92) / bw, (GROUND - 90) / bh);
+    const s = this.scale;
+    this.ox = -b.minX * s; this.oy = -b.minY * s; this.cx0 = (b.minX + b.maxX) / 2;
+    this.cv.width = Math.ceil(bw * s) + 2; this.cv.height = Math.ceil(bh * s) + 2;
+    const c = this.cx, now = performance.now();
+    c.setTransform(s, 0, 0, s, this.ox, this.oy);
+    c.lineCap = "round"; c.lineJoin = "round";
+    for (const t of this.segs) {
+      c.strokeStyle = t.woody ? hsl(t.hue - 45, 28, 30 + Math.min(t.depth, 40) * 0.3) : hsl(t.hue, 34, 26 + Math.min(t.depth, 40) * 0.45);
+      c.lineWidth = t.w + Math.min(7, Math.sqrt(Math.max(0, t.g.segs.length - t.idx)) * 0.3); c.beginPath(); c.moveTo(t.x1, t.y1); c.lineTo(t.x2, t.y2); c.stroke();
+    }
+    c.strokeStyle = "rgba(190,170,130,0.55)"; c.lineWidth = 0.8;
+    for (const t of this.thorns) { c.beginPath(); c.moveTo(t.x, t.y); c.lineTo(t.x + Math.cos(t.ang) * t.len, t.y + Math.sin(t.ang) * t.len); c.stroke(); }
+    for (const l of this.leaves) drawLeaf(c, l, this.sp.leafWidth);
+    for (const b2 of this.berries) { c.fillStyle = hsl(b2.hue, 60, 58); c.beginPath(); c.arc(b2.x, b2.y, b2.r, 0, TAU); c.fill(); }
+    for (const f of this.flowers) if (now - f.born > BLOOM_MS) drawFlower(c, f, this.sp.petals, 1);
+    this.dirty = false;
+  }
+}
+
+const BLOOM_MS = 1800;
+function drawLeaf(c, l, wf) {
+  const s = l.size;
+  c.save(); c.translate(l.x, l.y); c.rotate(l.ang);
+  c.fillStyle = l.dry ? hsl(30, 42, 30) : hsl(l.hue, 50, 38);
+  c.beginPath(); c.moveTo(0, 0);
+  c.quadraticCurveTo(s * 0.5, -s * wf, s, 0); c.quadraticCurveTo(s * 0.5, s * wf, 0, 0); c.fill();
+  c.strokeStyle = l.dry ? hsl(30, 30, 22) : hsl(l.hue, 40, 28); c.lineWidth = 0.5;
+  c.beginPath(); c.moveTo(0, 0); c.lineTo(s * 0.85, 0); c.stroke();
+  c.restore();
+}
+function drawFlower(c, f, n, p) {
+  const s = f.size * p;
+  if (s <= 0.2) return;
+  c.save(); c.translate(f.x, f.y); c.rotate(f.ang);
+  c.fillStyle = f.dry ? hsl(28, 30, 34) : hsl(f.hue, 72, 66);
+  for (let i = 0; i < n; i++) {
+    c.rotate(TAU / n); c.beginPath(); c.ellipse(s * 0.75, 0, s * 0.75, s * 0.38, 0, 0, TAU); c.fill();
+  }
+  c.fillStyle = f.dry ? hsl(28, 20, 22) : hsl(45, 90, 60);
+  c.beginPath(); c.arc(0, 0, s * 0.32, 0, TAU); c.fill();
+  c.restore();
+}
+
+// ---------- particles (in screen coordinates) ----------
+function toScreen(p, x, y) { return { x: p.bx + p.scale * x + p.sway * p.scale * y, y: GROUND + p.scale * y }; }
+function spawnPollen(p, at) {
+  const s = toScreen(p, at.x, at.y);
+  for (let i = 0; i < 3; i++) particles.push({ kind: "pollen", x: s.x, y: s.y, vx: (Math.random() - 0.5) * 14, vy: -10 - Math.random() * 14, life: 0, max: 2.5 + Math.random() * 1.5, hue: p.sp.flowerHue });
+}
+function spawnFall(p, l) {
+  const s = toScreen(p, l.x, l.y);
+  particles.push({ kind: "leaf", x: s.x, y: s.y, vx: (Math.random() - 0.5) * 20, vy: 8, life: 0, max: 6, rot: l.ang || 0, size: (l.size || 5) * p.scale });
+}
+
+// ---------- layout and network ----------
+let order = [];
+function layout() {
+  order = [...plants.values()].sort((a, b) => (a.meta.cwd || "").localeCompare(b.meta.cwd || "") || a.meta.started - b.meta.started);
+  const n = Math.max(1, order.length);
+  const slot = W / n;
+  order.forEach((p, i) => { p.x = slot * (i + 0.5); p.slotW = slot; p.dirty = true; });
+}
+function upsert(meta) {
+  let p = plants.get(meta.id);
+  if (!p) { p = new Plant(meta); plants.set(meta.id, p); layout(); }
+  else { const wasAlive = p.meta.alive; p.meta = meta; if (wasAlive !== meta.alive) p.dirty = true; }
+  return p;
+}
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.type === "snapshot") {
+      plants.clear();
+      for (const { plant, events } of msg.plants) { const p = new Plant(plant); plants.set(plant.id, p); for (const e of events) p.apply(e, false); }
+      layout();
+    } else if (msg.type === "plant") upsert(msg.plant);
+    else if (msg.type === "meta") upsert(msg.plant);
+    else if (msg.type === "event") { const p = plants.get(msg.id); if (p) p.apply(msg.ev, true); }
+    else if (msg.type === "gone") { plants.delete(msg.id); layout(); }
+  };
+  es.onerror = () => { es.close(); setTimeout(connect, 2000); };
+}
+
+// ---------- frame ----------
+const LEGEND = [["leaf", "read / search"], ["flower", "edit"], ["thorn", "bash"], ["branch", "subagent"], ["berry", "other tools"], ["withered", "error"]];
+let lastFrame = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(bg, 0, 0);
+  const t = now / 1000;
+  let busy = 0;
+  for (const p of order) {
+    const st = p.meta.alive ? p.meta.status : "dead";
+    if (st === "busy") busy++;
+    if (p.dirty) p.bake(p.slotW);
+    const amp = st === "busy" ? 0.03 : st === "idle" ? 0.014 : 0.004;
+    p.sway = Math.sin(t * p.swayF + p.phase) * amp + Math.sin(t * 0.37 + p.phase * 2) * amp * 0.4;
+    let alpha = 1;
+    if (!p.meta.alive) alpha = clamp(1 - (Date.now() - (p.meta.deadAt || Date.now())) / (15 * 60e3), 0.08, 0.7);
+    ctx.globalAlpha = alpha;
+    ctx.filter = p.meta.alive ? "none" : "grayscale(0.85)";
+    p.bx = p.x - clamp((p.cx0 || 0) * p.scale, -p.slotW * 0.3, p.slotW * 0.3);
+    ctx.setTransform(1, 0, p.sway, 1, p.bx, GROUND);
+    ctx.drawImage(p.cv, -p.ox, -p.oy);
+    ctx.filter = "none";
+    // dynamic layer: opening flowers and the active tip
+    const s = p.scale;
+    ctx.setTransform(s, 0, p.sway * s, s, p.bx, GROUND);
+    let blooming = false;
+    for (let i = p.flowers.length - 1; i >= 0 && i >= p.flowers.length - 12; i--) {
+      const f = p.flowers[i], age = now - f.born;
+      if (age < BLOOM_MS) { blooming = true; const k = age / BLOOM_MS; drawFlower(ctx, f, p.sp.petals, 1 - Math.pow(1 - k, 3)); }
+    }
+    if (!blooming && p.flowers.length && now - p.flowers[p.flowers.length - 1].born < BLOOM_MS + 100) p.dirty = true;
+    if (st === "busy" && p.lastGrow) {
+      const fresh = clamp(1 - (now - p.lastGrow.t) / 20000, 0.35, 1);
+      const r = (4 + Math.sin(t * 3 + p.phase) * 1.5) / Math.sqrt(s);
+      const g = ctx.createRadialGradient(p.lastGrow.x, p.lastGrow.y, 0, p.lastGrow.x, p.lastGrow.y, r * 3);
+      g.addColorStop(0, hsl(p.sp.flowerHue, 90, 80, 0.75 * fresh)); g.addColorStop(1, hsl(p.sp.flowerHue, 90, 70, 0));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.lastGrow.x, p.lastGrow.y, r * 3, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // labels
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const maxW = p.slotW - 24;
+    const dot = st === "busy" ? hsl(130, 70, 55, 0.6 + 0.4 * Math.sin(t * 4)) : st === "idle" ? "rgba(140,160,190,0.7)" : "rgba(120,90,80,0.7)";
+    ctx.fillStyle = dot; ctx.beginPath(); ctx.arc(p.x - Math.min(maxW / 2, 150) , GROUND + 30, 4, 0, TAU); ctx.fill();
+    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+    ctx.font = "600 15px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillStyle = p.meta.alive ? "rgba(225,230,240,0.9)" : "rgba(160,160,160,0.5)";
+    ctx.fillText(fit(p.meta.name || "", maxW - 30), p.x, GROUND + 35);
+    ctx.font = "13px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillStyle = "rgba(150,165,185,0.75)";
+    const proj = (p.meta.cwd || "").split("/").filter(Boolean).pop() || "";
+    ctx.fillText(fit(proj + (p.lastDesc ? " · " + p.lastDesc : ""), maxW), p.x, GROUND + 58);
+    ctx.fillStyle = "rgba(150,165,185,0.45)";
+    ctx.fillText(p.segs.length + " stems · " + p.flowers.length + " flowers · " + p.leaves.length + " leaves" + (p.growers.size > 1 ? " · " + (p.growers.size - 1) + " subagents" : ""), p.x, GROUND + 80);
+  }
+  // particles
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const q = particles[i]; q.life += dt;
+    if (q.life > q.max) { particles.splice(i, 1); continue; }
+    const a = 1 - q.life / q.max;
+    if (q.kind === "pollen") {
+      q.vx += Math.sin(t * 2 + i) * 6 * dt; q.x += q.vx * dt; q.y += q.vy * dt;
+      ctx.fillStyle = hsl(q.hue + 40, 90, 75, a * 0.8); ctx.fillRect(q.x, q.y, 2, 2);
+    } else {
+      q.vy = Math.min(q.vy + 15 * dt, 40); q.x += (q.vx + Math.sin(t * 3 + i) * 25) * dt; q.y = Math.min(GROUND - 2, q.y + q.vy * dt); q.rot += dt * 2;
+      ctx.save(); ctx.translate(q.x, q.y); ctx.rotate(q.rot); ctx.fillStyle = hsl(30, 45, 35, a);
+      ctx.beginPath(); ctx.ellipse(0, 0, q.size * 0.5, q.size * 0.2, 0, 0, TAU); ctx.fill(); ctx.restore();
+    }
+  }
+  // HUD
+  ctx.textAlign = "left"; ctx.font = "600 14px ui-sans-serif, system-ui, sans-serif"; ctx.fillStyle = "rgba(200,210,225,0.6)";
+  const d = new Date();
+  ctx.fillText(`garden · ${order.filter(p => p.meta.alive).length} agents · ${busy} working · ${d.toTimeString().slice(0, 5)}`, 22, 32);
+  ctx.textAlign = "right"; ctx.font = "12px ui-sans-serif, system-ui, sans-serif"; ctx.fillStyle = "rgba(150,165,185,0.4)";
+  ctx.fillText(LEGEND.map(([a, b]) => a + " = " + b).join("   "), W - 22, 32);
+}
+const fitCache = new Map();
+function fit(s, w) {
+  const key = ctx.font + "|" + w + "|" + s;
+  let v = fitCache.get(key);
+  if (v !== undefined) return v;
+  v = s;
+  if (ctx.measureText(v).width > w) { while (v.length > 1 && ctx.measureText(v + "…").width > w) v = v.slice(0, -1); v += "…"; }
+  if (fitCache.size > 2000) fitCache.clear();
+  fitCache.set(key, v);
+  return v;
+}
+
+addEventListener("resize", resize);
+resize(); connect(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>

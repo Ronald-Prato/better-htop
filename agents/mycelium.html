@@ -1,0 +1,841 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<title>Mycelium</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04060b; overflow: hidden; cursor: default; }
+  body.idle { cursor: none; }
+  canvas { display: block; }
+  /* "Halo" tooltip */
+  #tip { position: fixed; left: 0; top: 0; width: 340px; pointer-events: none; opacity: 0; transition: opacity .15s; }
+  #tip.on { opacity: 1; }
+  .tt, .tt *, .tt *::before { box-sizing: border-box; }
+  .tt {
+    --accent: hsl(var(--hue) 85% 70%); --dim: hsl(var(--hue) 70% 50% / .22);
+    width: 100%; padding: 18px 19px; color: #f2f5fa; font: 14px/1.35 ui-sans-serif, system-ui, sans-serif; overflow-wrap: anywhere;
+    background: linear-gradient(145deg, hsl(var(--hue) 45% 13% / .96), rgba(11, 16, 26, .94) 75%);
+    border: 1px solid hsl(var(--hue) 70% 70% / .25); border-radius: 14px;
+    box-shadow: 0 12px 32px #000a, 0 0 24px var(--dim); backdrop-filter: blur(6px);
+  }
+  .tt .top { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 15px; }
+  .tt .tag { color: var(--accent); font-size: 10px; letter-spacing: .13em; text-transform: uppercase; }
+  .tt .status { color: var(--accent); font-size: 12px; white-space: nowrap; }
+  .tt .status::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 7px; vertical-align: 2px; box-shadow: 0 0 8px currentColor; }
+  .tt .status.working::before { animation: beat 1.6s ease-in-out infinite; }
+  .tt .status.done { color: #8d8a86; }
+  @keyframes beat { 50% { opacity: .35; box-shadow: 0 0 2px currentColor; } }
+  .tt .title { font-size: 16px; line-height: 1.25; font-weight: 650; letter-spacing: -.02em; }
+  .tt .sub { color: #a3adbf; font-size: 12px; margin-top: 5px; }
+  .tt .details { border-top: 1px solid #ffffff18; margin-top: 16px; padding-top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; font-size: 12px; }
+  .tt .model { display: inline-flex; align-items: center; gap: 6px; }
+  .tt .mark { width: 16px; height: 16px; flex: none; fill: #d97757; filter: drop-shadow(0 0 5px rgba(217, 119, 87, .45)); }
+  .tt .pips { display: inline-flex; gap: 4px; vertical-align: 2px; margin-right: 6px; }
+  .tt .pips i { display: block; width: 5px; height: 5px; border-radius: 50%; background: #475064; }
+  .tt .pips i.lit { background: var(--accent); box-shadow: 0 0 7px var(--accent); }
+  .tt .muted { color: #a3adbf; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="tip"></div>
+<script>
+"use strict";
+// Mycelium: every agent is a colony that grows into free space.
+// Hyphae are drawn once onto an accumulating canvas; an occupancy grid
+// decides where to grow and keeps colonies from overrunning each other.
+
+const TAU = Math.PI * 2;
+function hash(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const hsl = (h, s, l, a = 1) => `hsla(${((h % 360) + 360) % 360},${s}%,${l}%,${a})`;
+const angDiff = (a, b) => { let d = a - b; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU; return d; };
+
+function category(tool) {
+  if (!tool) return "other";
+  const t = tool.toLowerCase();
+  if (/^(read|grep|glob|ls|webfetch|websearch|notebookread)$/.test(t) || /(__get_|__list|__read|__search|__find|__query|_snapshot|thread_read)/.test(t)) return "explore";
+  if (/^(edit|write|multiedit|notebookedit)$/.test(t) || /(__update|__create|__insert|__set)/.test(t)) return "edit";
+  if (/^(bash|monitor|powershell)$/.test(t) || /background_wait/.test(t)) return "bash";
+  if (/^(agent|task|workflow)$/.test(t) || /(delegate_task|thread_launch|create_threads)/.test(t)) return "spawn";
+  return "other";
+}
+const isDelegate = (tool) => /(delegate_task|thread_launch|create_threads)/i.test(tool || "");
+
+// ---------- canvas ----------
+const cv = document.getElementById("c"), ctx = cv.getContext("2d", { alpha: false });
+const W = cv.width = innerWidth, H = cv.height = innerHeight;
+addEventListener("resize", () => location.reload());
+const trail = document.createElement("canvas"); trail.width = W; trail.height = H;
+const tx = trail.getContext("2d");
+const bg = document.createElement("canvas"); bg.width = W; bg.height = H;
+{
+  const b = bg.getContext("2d");
+  b.fillStyle = "#04060b"; b.fillRect(0, 0, W, H);
+  const g = b.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.hypot(W, H) / 2);
+  g.addColorStop(0, "rgba(20,28,40,0.35)"); g.addColorStop(1, "rgba(0,0,0,0)");
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+}
+// glow: the mycelium at 1/4 and 1/8 resolution, blurred and added on top
+const glow = document.createElement("canvas"); glow.width = W >> 2; glow.height = H >> 2;
+const gx = glow.getContext("2d");
+const halo = document.createElement("canvas"); halo.width = W >> 3; halo.height = H >> 3;
+const hx = halo.getContext("2d");
+let trailDirty = true, lastGlow = 0;
+function updateGlow() {
+  gx.clearRect(0, 0, glow.width, glow.height);
+  gx.filter = "blur(2px)"; gx.drawImage(trail, 0, 0, glow.width, glow.height); gx.filter = "none";
+  hx.clearRect(0, 0, halo.width, halo.height);
+  hx.filter = "blur(3px)"; hx.drawImage(glow, 0, 0, halo.width, halo.height); hx.filter = "none";
+  // everything static in one layer: background + halo + hyphae (one full-screen copy per frame instead of three)
+  bsx.globalCompositeOperation = "source-over"; bsx.globalAlpha = 1; bsx.drawImage(bg, 0, 0);
+  bsx.globalCompositeOperation = "lighter"; bsx.imageSmoothingQuality = "high";
+  bsx.globalAlpha = 0.75; bsx.drawImage(halo, 0, 0, W, H);
+  bsx.globalAlpha = 1; bsx.drawImage(trail, 0, 0);
+  // a saturated copy of the glow, which the waves light up
+  ltx.globalCompositeOperation = "source-over"; ltx.clearRect(0, 0, lit.width, lit.height);
+  ltx.drawImage(glow, 0, 0); ltx.globalCompositeOperation = "lighter";
+  for (let k = 0; k < 4; k++) ltx.drawImage(glow, 0, 0);
+  ltx.drawImage(trail, 0, 0, lit.width, lit.height); ltx.drawImage(trail, 0, 0, lit.width, lit.height);
+  trailDirty = false;
+}
+const base = document.createElement("canvas"); base.width = W; base.height = H;
+const bsx = base.getContext("2d", { alpha: false });
+// highlight for the colony under the cursor
+const hl = document.createElement("canvas"); hl.width = W; hl.height = H;
+const hlx = hl.getContext("2d");
+const sprites = new Map();
+function sprite(h) {
+  const k = Math.round((((h % 360) + 360) % 360) / 10);
+  let s = sprites.get(k);
+  if (!s) {
+    s = document.createElement("canvas"); s.width = s.height = 64;
+    const c = s.getContext("2d"), g = c.createRadialGradient(32, 32, 0, 32, 32, 32);
+    g.addColorStop(0, hsl(k * 10, 90, 85, 1)); g.addColorStop(0.25, hsl(k * 10, 90, 65, 0.5)); g.addColorStop(1, hsl(k * 10, 90, 50, 0));
+    c.fillStyle = g; c.fillRect(0, 0, 64, 64); sprites.set(k, s);
+  }
+  return s;
+}
+
+// ---------- occupancy grid ----------
+const CELL = 10, GW = Math.ceil(W / CELL), GH = Math.ceil(H / CELL);
+const grid = new Int16Array(GW * GH);
+const cellOf = (x, y) => clamp(Math.floor(y / CELL), 0, GH - 1) * GW + clamp(Math.floor(x / CELL), 0, GW - 1);
+const owner = (x, y) => grid[cellOf(x, y)];
+
+// ---------- colonies ----------
+const STY = {
+  explore: { len: 5, jit: 0.9, branch: 0.2, w: 0.7 },
+  bash: { len: 9, jit: 0.35, branch: 0.05, w: 1.7 },
+  edit: { len: 6, jit: 0.6, branch: 0.1, w: 1.1 },
+  other: { len: 6, jit: 0.7, branch: 0.12, w: 1.0 },
+  spawn: { len: 7, jit: 0.5, branch: 0.25, w: 1.2 },
+};
+const ENERGY = { explore: 5, bash: 7, edit: 4, other: 3, spawn: 5 };
+const MAXTIPS = 10, DEAD_MS = 15 * 60e3, SUB_IDLE_MS = 10 * 60e3;
+const byOid = [null];
+const cols = new Map();      // key -> Colony
+const sessions = new Map();  // sessionId -> meta
+const spawns = [];           // recent delegate_task calls, to link child sessions to their parent
+const particles = [];
+let replaying = false, needRebuild = false, lastRebuild = 0;
+
+class Colony {
+  constructor(key, sid, agent, x, y, hue, parent) {
+    this.key = key; this.sid = sid; this.agent = agent; this.parent = parent;
+    this.oid = byOid.length; byOid.push(this);
+    this.r = rng(hash(key)); this.hue = hue;
+    this.cx = x; this.cy = y;
+    this.segs = []; this.fruits = []; this.stains = [];
+    this.tips = []; this.energy = 0; this.style = "other"; this.rr = 0;
+    this.lastEv = 0; this.lastGrow = { x, y }; this.pulse = 0; this.born = performance.now();
+    this.removed = false;
+    // life: paths of retired tips (where sap keeps flowing) and effect timers
+    this.veins = []; this.beat = 0; this.nextBeat = performance.now() + this.r() * 4000;
+    this.sporeAcc = 0; this.sapAcc = 0;
+    grid[cellOf(x, y)] = this.oid;
+    const n = 3 + Math.floor(this.r() * 3);
+    for (let i = 0; i < n; i++) this.tips.push({ x, y, ang: (i / n) * TAU + this.r(), path: [x, y] });
+  }
+  get dead() {
+    const m = sessions.get(this.sid);
+    if (!m || !m.alive) return true;
+    return this.agent !== null && Date.now() - this.lastEv > SUB_IDLE_MS;
+  }
+  get deadSince() {
+    const m = sessions.get(this.sid);
+    if (!m || !m.alive) return m && m.deadAt ? m.deadAt : Date.now();
+    return this.lastEv + SUB_IDLE_MS;
+  }
+  get alpha() { return this.dead ? clamp(0.6 * (1 - (Date.now() - this.deadSince) / DEAD_MS), 0, 0.6) : 1; }
+  get active() {
+    if (this.dead) return false;
+    if (this.agent === null) { const m = sessions.get(this.sid); return m && m.status === "busy"; }
+    return Date.now() - this.lastEv < 45e3;
+  }
+}
+const yieldable = (o) => { const c = byOid[o]; return !c || c.removed || (c.dead && c.alpha < 0.25); };
+
+function liveCount() { let n = 0; for (const c of cols.values()) if (!c.dead) n++; return Math.max(1, n); }
+function quota() { return clamp(Math.floor((GW * GH * 0.85 / liveCount()) * 1.5), 250, 30000); }
+
+// the cell farthest from anything occupied (BFS distance transform)
+function freestPoint(nx, ny, pull) {
+  const dist = new Int16Array(GW * GH).fill(-1), q = new Int32Array(GW * GH);
+  let qh = 0, qt = 0;
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const i = y * GW + x, o = grid[i];
+    if (x === 0 || y === 0 || x === GW - 1 || y === GH - 1 || (o && !yieldable(o))) { dist[i] = 0; q[qt++] = i; }
+  }
+  while (qh < qt) {
+    const i = q[qh++], x = i % GW, y = (i / GW) | 0, d = dist[i] + 1;
+    if (x > 0 && dist[i - 1] < 0) { dist[i - 1] = d; q[qt++] = i - 1; }
+    if (x < GW - 1 && dist[i + 1] < 0) { dist[i + 1] = d; q[qt++] = i + 1; }
+    if (y > 0 && dist[i - GW] < 0) { dist[i - GW] = d; q[qt++] = i - GW; }
+    if (y < GH - 1 && dist[i + GW] < 0) { dist[i + GW] = d; q[qt++] = i + GW; }
+  }
+  let best = -1e9, bi = (GH >> 1) * GW + (GW >> 1);
+  const ncx = nx / CELL, ncy = ny / CELL;
+  for (let i = 0; i < GW * GH; i++) {
+    if (dist[i] <= 0) continue;
+    const x = i % GW, y = (i / GW) | 0;
+    const s = dist[i] - (pull ? pull * Math.hypot(x - ncx, y - ncy) : 0) + ((i * 2654435761) >>> 28) * 0.01;
+    if (s > best) { best = s; bi = i; }
+  }
+  return { x: (bi % GW + 0.5) * CELL, y: (((bi / GW) | 0) + 0.5) * CELL };
+}
+
+function pickHue(seed) {
+  const used = [...cols.values()].filter(c => !c.dead && c.agent === null).map(c => c.hue);
+  let best = seed, bestD = -1;
+  for (let k = 0; k < 12; k++) {
+    const h = (seed + k * 30) % 360;
+    const d = used.length ? Math.min(...used.map(u => Math.abs(angDiff(h * Math.PI / 180, u * Math.PI / 180)))) : 9;
+    if (d > bestD + 0.01) { bestD = d; best = h; }
+  }
+  return best;
+}
+
+function colonyFor(sid, agent, t) {
+  const key = agent ? sid + "/" + agent : sid;
+  let c = cols.get(key);
+  if (c) return c;
+  let parent = null;
+  if (agent) parent = colonyFor(sid, null, t);
+  else {
+    const m = sessions.get(sid), st = m ? m.started : t;
+    let bestDt = 1e18;
+    for (const s of spawns) {
+      if (s.used || s.sid === sid) continue;
+      const dt = st - s.t;
+      if (dt > -10e3 && dt < 120e3 && Math.abs(dt) < bestDt) { bestDt = Math.abs(dt); parent = s; }
+    }
+    if (parent) { parent.used = true; parent = cols.get(parent.key) || null; }
+  }
+  let p, hue;
+  if (parent) {
+    p = freestPoint(parent.lastGrow.x, parent.lastGrow.y, 0.35);
+    hue = (parent.hue + (hash(key) % 70) - 35 + 360) % 360;
+  } else {
+    p = freestPoint(0, 0, 0);
+    hue = pickHue(hash(key) % 360);
+  }
+  c = new Colony(key, sid, agent || null, p.x, p.y, hue, parent);
+  cols.set(key, c);
+  drawNucleus(tx, c);
+  if (parent && !replaying) particles.push({ x0: parent.lastGrow.x, y0: parent.lastGrow.y, x1: p.x, y1: p.y, t0: performance.now(), dur: 1400, hue });
+  return c;
+}
+
+// ---------- growth ----------
+function step(c) {
+  const st = STY[c.style] || STY.other, r = c.r;
+  if (!c.tips.length && !reseed(c)) { c.energy = 0; return; }
+  const i = c.rr++ % c.tips.length, tip = c.tips[i];
+  let best = null, bestScore = -1e9;
+  for (let k = 0; k < 5; k++) {
+    const a = tip.ang + (r() - 0.5) * st.jit * (1 + k * 0.6);
+    const nx = tip.x + Math.cos(a) * st.len, ny = tip.y + Math.sin(a) * st.len;
+    if (nx < 3 || ny < 3 || nx > W - 3 || ny > H - 3) continue;
+    const o = owner(nx, ny);
+    let sc;
+    if (o === 0 || yieldable(o)) sc = 2; else if (o === c.oid) sc = 0.4; else continue;
+    const o2 = owner(tip.x + Math.cos(a) * st.len * 3, tip.y + Math.sin(a) * st.len * 3);
+    if (o2 === 0) sc += 0.6; else if (o2 !== c.oid && !yieldable(o2)) sc -= 0.8;
+    sc += r() * 0.3;
+    if (sc > bestScore) { bestScore = sc; best = { a, nx, ny }; }
+  }
+  if (!best || (bestScore < 0.7 && r() < 0.45)) { retireTip(c, i); return; }
+  c.segs.push(tip.x, tip.y, best.nx, best.ny, st.w);
+  if (!replaying) drawSeg(tx, c, tip.x, tip.y, best.nx, best.ny, st.w, 1);
+  const ci = cellOf(best.nx, best.ny), mi = cellOf((tip.x + best.nx) / 2, (tip.y + best.ny) / 2);
+  if (grid[ci] === 0 || yieldable(grid[ci])) grid[ci] = c.oid;
+  if (grid[mi] === 0 || yieldable(grid[mi])) grid[mi] = c.oid;
+  tip.x = best.nx; tip.y = best.ny;
+  tip.path.push(tip.x, tip.y); if (tip.path.length > PATH_MAX) tip.path.splice(0, 2);
+  tip.ang = best.a + angDiff(Math.atan2(tip.y - c.cy, tip.x - c.cx), best.a) * 0.06;
+  if (r() < st.branch && c.tips.length < MAXTIPS) c.tips.push({ x: tip.x, y: tip.y, ang: tip.ang + (r() < 0.5 ? -1 : 1) * (0.5 + r() * 0.6), path: tip.path.slice(-40) });
+  c.lastGrow = { x: tip.x, y: tip.y };
+  if (c.segs.length / 5 > quota() * 1.1) dieback(c);
+}
+
+// the oldest hyphae die back and free up space (fairy rings)
+function dieback(c) {
+  const drop = c.segs.length / 5 - quota();
+  if (drop <= 0) return;
+  for (let k = 0; k < drop; k++) {
+    const j = k * 5, ci = cellOf(c.segs[j + 2], c.segs[j + 3]);
+    if (grid[ci] === c.oid) grid[ci] = 0;
+  }
+  c.segs.splice(0, drop * 5);
+  c.veins.length = 0; // they may run through hyphae that are gone
+  needRebuild = true;
+}
+
+// a blocked tip leaves its path behind as a vein, so sap keeps flowing through it
+const PATH_MAX = 96, VEINS_MAX = 14;
+function retireTip(c, i) {
+  const tip = c.tips[i];
+  c.tips.splice(i, 1);
+  if (tip.path.length >= 12) { c.veins.push(tip.path); if (c.veins.length > VEINS_MAX) c.veins.shift(); }
+}
+
+function reseed(c) {
+  const n = c.segs.length / 5, r = c.r;
+  for (let k = 0; k < 30 && n > 0; k++) {
+    const j = Math.floor(r() * n) * 5, x = c.segs[j + 2], y = c.segs[j + 3];
+    for (let d = 0; d < 8; d++) {
+      const a = (d / 8) * TAU + r() * 0.4, nx = x + Math.cos(a) * CELL * 1.5, ny = y + Math.sin(a) * CELL * 1.5;
+      if (nx < 3 || ny < 3 || nx > W - 3 || ny > H - 3) continue;
+      const o = owner(nx, ny);
+      if (o === 0 || yieldable(o)) { c.tips.push({ x, y, ang: a, path: [c.segs[j], c.segs[j + 1], x, y] }); return true; }
+    }
+  }
+  if (n === 0) { c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] }); return true; }
+  return false;
+}
+
+function apply(sid, ev) {
+  const c = colonyFor(sid, ev.a || null, ev.t);
+  c.lastEv = replaying ? ev.t : Date.now();
+  const r = c.r;
+  if (!replaying) liven(c, ev);
+  if (ev.k === "text") { c.pulse = performance.now(); c.energy += 1; return; }
+  if (ev.k === "err") {
+    const s = { x: c.lastGrow.x, y: c.lastGrow.y, rad: 4 + r() * 4 };
+    c.stains.push(s); if (!replaying) drawStain(tx, s, 1);
+    return;
+  }
+  if (ev.k === "prompt") {
+    for (let k = 0; k < 2; k++) if (c.tips.length < MAXTIPS) c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] });
+    c.energy += 12; c.style = "spawn"; return;
+  }
+  const cat = category(ev.tool);
+  c.style = cat; c.energy += ENERGY[cat] || 3;
+  if (cat === "edit") {
+    const f = { x: c.lastGrow.x, y: c.lastGrow.y, s: 1.6 + r() * 1.8, hue: c.hue + 25, t: replaying ? 0 : performance.now() };
+    c.fruits.push(f); if (!replaying) drawFruit(tx, f, 1);
+  }
+  if (cat === "spawn") {
+    if (isDelegate(ev.tool)) spawns.push({ t: ev.t, sid, key: c.key, used: false });
+    if (spawns.length > 200) spawns.shift();
+    if (!replaying) for (let k = 0; k < 6; k++) {
+      const a = r() * TAU, d = 30 + r() * 60;
+      particles.push({ x0: c.lastGrow.x, y0: c.lastGrow.y, x1: c.lastGrow.x + Math.cos(a) * d, y1: c.lastGrow.y + Math.sin(a) * d, t0: performance.now(), dur: 900 + r() * 600, hue: c.hue });
+    }
+  }
+}
+
+// ---------- drawing ----------
+function drawSeg(g, c, x1, y1, x2, y2, w, a) {
+  trailDirty = true;
+  g.globalCompositeOperation = "lighter";
+  g.strokeStyle = hsl(c.hue, 70, 58, 0.38 * a); g.lineWidth = w; g.lineCap = "round";
+  g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+}
+function drawNucleus(g, c) {
+  g.globalCompositeOperation = "lighter";
+  g.fillStyle = hsl(c.hue, 80, 70, 0.5 * c.alpha); g.beginPath(); g.arc(c.cx, c.cy, 2.5, 0, TAU); g.fill();
+}
+function drawFruit(g, f, a) {
+  trailDirty = true;
+  g.globalCompositeOperation = "lighter";
+  g.fillStyle = hsl(f.hue, 85, 72, 0.85 * a);
+  g.beginPath(); g.arc(f.x, f.y, f.s, 0, TAU); g.fill();
+  g.fillStyle = hsl(f.hue, 85, 60, 0.18 * a);
+  g.beginPath(); g.arc(f.x, f.y, f.s * 3, 0, TAU); g.fill();
+}
+function drawStain(g, s, a) {
+  g.globalCompositeOperation = "source-over";
+  g.fillStyle = `rgba(4,6,11,${0.75 * a})`; g.beginPath(); g.arc(s.x, s.y, s.rad, 0, TAU); g.fill();
+  g.strokeStyle = `rgba(150,60,40,${0.45 * a})`; g.lineWidth = 0.8; g.beginPath(); g.arc(s.x, s.y, s.rad, 0, TAU); g.stroke();
+}
+function rebuild() {
+  tx.globalCompositeOperation = "source-over";
+  tx.clearRect(0, 0, W, H);
+  tx.globalCompositeOperation = "lighter"; tx.lineCap = "round";
+  for (const c of cols.values()) {
+    const a = c.alpha;
+    if (a <= 0.01) continue;
+    for (const w of [0.7, 1.0, 1.1, 1.2, 1.7]) {
+      tx.strokeStyle = hsl(c.hue, 70, 58, 0.38 * a); tx.lineWidth = w; tx.beginPath();
+      let any = false;
+      for (let j = 0; j < c.segs.length; j += 5) if (c.segs[j + 4] === w) { tx.moveTo(c.segs[j], c.segs[j + 1]); tx.lineTo(c.segs[j + 2], c.segs[j + 3]); any = true; }
+      if (any) tx.stroke();
+    }
+    drawNucleus(tx, c);
+    for (const f of c.fruits) drawFruit(tx, f, a);
+  }
+  for (const c of cols.values()) if (c.alpha > 0.01) for (const s of c.stains) drawStain(tx, s, c.alpha);
+  needRebuild = false; lastRebuild = performance.now(); trailDirty = true; hlKey = null;
+}
+
+// ---------- life ----------
+// Everything that moves lives here: small sprites on the main canvas plus a 1/4-resolution
+// layer for the waves. None of it touches the accumulated mycelium.
+const TINT = { explore: -22, edit: 28, bash: 8, spawn: 45, other: 0, text: -8, prompt: 0, sap: 0 };
+const now0 = () => performance.now();
+
+// sap: sparks that run along a tip's path (or a vein), outwards or back to the nucleus
+const saps = [], SAP_MAX = 220;
+function emitSap(c, inward, kind, speed = 1) {
+  if (saps.length >= SAP_MAX) return;
+  const nt = c.tips.length, total = nt + c.veins.length;
+  if (!total) return;
+  // live tips weigh twice as much as veins
+  let k = Math.floor(Math.random() * (nt * 2 + c.veins.length));
+  const src = k < nt * 2 ? c.tips[k >> 1].path : c.veins[k - nt * 2];
+  const n = src.length >> 1;
+  if (n < 5) return;
+  const path = src.slice(); // the tip keeps growing; the spark follows a frozen copy
+  saps.push({
+    c, path, n, pos: inward ? n - 1 : 0, dir: inward ? -1 : 1,
+    v: (8 + Math.random() * 10) * speed, hue: c.hue + (TINT[kind] || 0),
+    sz: kind === "sap" ? 9 : 11 + Math.random() * 4, a: kind === "sap" ? 0.75 : 1,
+  });
+}
+function drawSaps(dt) {
+  for (let i = saps.length - 1; i >= 0; i--) {
+    const s = saps[i];
+    s.pos += s.dir * s.v * dt;
+    if (s.pos < 0 || s.pos > s.n - 1 || s.c.removed) { saps.splice(i, 1); continue; }
+    const fade = clamp(Math.min(s.pos, s.n - 1 - s.pos) / 2.5, 0, 1) * s.c.alpha;
+    const spr = sprite(s.hue);
+    for (let k = 0; k < 3; k++) {
+      const p = clamp(s.pos - s.dir * k * 0.9, 0, s.n - 1), j = Math.floor(p), f = p - j, j2 = Math.min(j + 1, s.n - 1);
+      const x = s.path[j * 2] + (s.path[j2 * 2] - s.path[j * 2]) * f, y = s.path[j * 2 + 1] + (s.path[j2 * 2 + 1] - s.path[j * 2 + 1]) * f;
+      const sz = s.sz * (1 - k * 0.28);
+      ctx.globalAlpha = s.a * fade * (1 - k * 0.38);
+      ctx.drawImage(spr, x - sz / 2, y - sz / 2, sz, sz);
+    }
+  }
+}
+
+// waves: a soft ring that only lights the hyphae it passes over (a mask on the glow)
+const RING = document.createElement("canvas"); RING.width = RING.height = 128;
+{
+  const c = RING.getContext("2d"), g = c.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "rgba(255,255,255,0)"); g.addColorStop(0.45, "rgba(255,255,255,0.08)");
+  g.addColorStop(0.84, "rgba(255,255,255,1)"); g.addColorStop(1, "rgba(255,255,255,0)");
+  c.fillStyle = g; c.fillRect(0, 0, 128, 128);
+}
+const wave = document.createElement("canvas"); wave.width = W >> 2; wave.height = H >> 2;
+const wvx = wave.getContext("2d");
+const lit = document.createElement("canvas"); lit.width = W >> 2; lit.height = H >> 2;
+const ltx = lit.getContext("2d");
+const waves = [];
+function emitWave(x, y, maxR, dur, str) {
+  if (waves.length >= 24) waves.shift();
+  waves.push({ x, y, maxR, dur, str, t0: now0() });
+}
+function drawWaves(now) {
+  if (!waves.length) return;
+  wvx.globalCompositeOperation = "source-over"; wvx.clearRect(0, 0, wave.width, wave.height);
+  for (let i = waves.length - 1; i >= 0; i--) {
+    const w = waves[i], p = (now - w.t0) / w.dur;
+    if (p >= 1) { waves.splice(i, 1); continue; }
+    const r = w.maxR * (1 - Math.pow(1 - p, 2.2)) + 6;
+    wvx.globalAlpha = w.str * Math.pow(1 - p, 1.2) * Math.min(1, p * 10);
+    wvx.drawImage(RING, (w.x - r) / 4, (w.y - r) / 4, r / 2, r / 2);
+  }
+  wvx.globalAlpha = 1; wvx.globalCompositeOperation = "source-in";
+  wvx.drawImage(lit, 0, 0);
+  ctx.globalAlpha = 1; ctx.drawImage(wave, 0, 0, W, H); ctx.drawImage(wave, 0, 0, W, H);
+}
+
+// spores: motes released by the tips that drift on a slow flow field
+const spores = [], SPORE_MAX = 260;
+function emitSpore(x, y, hue, burst = 0) {
+  if (spores.length >= SPORE_MAX) return;
+  const a = Math.random() * TAU, v = burst ? 20 + Math.random() * 30 : 4 + Math.random() * 6;
+  spores.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, hue, t: 0, life: 6 + Math.random() * 6, sz: 6 + Math.random() * 5 });
+}
+function drawSpores(dt, t) {
+  for (let i = spores.length - 1; i >= 0; i--) {
+    const s = spores[i];
+    s.t += dt;
+    if (s.t > s.life) { spores.splice(i, 1); continue; }
+    const a = 1.8 * Math.sin(s.x * 0.0029 + t * 0.07) + 1.8 * Math.cos(s.y * 0.0034 - t * 0.05);
+    const k = Math.min(1, dt * 0.7);
+    s.vx += (Math.cos(a) * 9 - s.vx) * k; s.vy += (Math.sin(a) * 9 - 3 - s.vy) * k;
+    s.x += s.vx * dt; s.y += s.vy * dt;
+    const p = s.t / s.life;
+    ctx.globalAlpha = 0.7 * Math.min(1, s.t * 2) * (1 - p) * (0.75 + 0.25 * Math.sin(t * 4 + i));
+    ctx.drawImage(sprite(s.hue), s.x - s.sz / 2, s.y - s.sz / 2, s.sz, s.sz);
+  }
+}
+
+// captions: what each colony just did, floating briefly next to its tip
+const captions = new Map(), CAPTION_MS = 5200, CAPTION_MAX = 7;
+ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
+function caption(c, text) {
+  if (!text) return;
+  text = String(text).replace(/\s+/g, " ").trim();
+  if (text.length > 56) text = text.slice(0, 55) + "…";
+  captions.delete(c.key);
+  if (captions.size >= CAPTION_MAX) captions.delete(captions.keys().next().value);
+  ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
+  const w = ctx.measureText(text).width;
+  const x = clamp(c.lastGrow.x + 12, 8, W - w - 8), y = clamp(c.lastGrow.y - 10, 20, H - 8);
+  captions.set(c.key, { c, text, x, y, t0: now0() });
+}
+function drawCaptions(now) {
+  if (!captions.size) return;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
+  for (const [k, cp] of captions) {
+    const age = now - cp.t0;
+    if (age > CAPTION_MS || cp.c.removed) { captions.delete(k); continue; }
+    const p = age / CAPTION_MS;
+    ctx.globalAlpha = 0.9 * Math.min(1, age / 300) * Math.min(1, (CAPTION_MS - age) / 1500) * cp.c.alpha;
+    ctx.fillStyle = hsl(cp.c.hue, 85, 84);
+    ctx.fillText(cp.text, cp.x, cp.y - 16 * p);
+  }
+  ctx.globalCompositeOperation = "lighter";
+}
+
+// a live event: sap, a wave, spores and a caption, depending on what the agent did
+function liven(c, ev) {
+  const t = now0(), g = c.lastGrow;
+  if (ev.k === "prompt") {
+    emitWave(c.cx, c.cy, 520, 3400, 1); c.beat = t;
+    for (let k = 0; k < 6; k++) emitSap(c, false, "prompt", 1.4);
+    return;
+  }
+  if (ev.k === "text") { emitWave(c.cx, c.cy, 240, 2200, 0.7); c.beat = t; emitSap(c, false, "text"); return; }
+  if (ev.k === "err") {
+    emitWave(g.x, g.y, 90, 1200, 0.9);
+    for (let k = 0; k < 5; k++) emitSpore(g.x, g.y, 8, 1);
+    return;
+  }
+  const cat = category(ev.tool);
+  // reading pulls sap to the nucleus; editing, running commands or spawning agents push it to the tips
+  const n = cat === "bash" ? 4 : cat === "spawn" ? 5 : 3;
+  for (let k = 0; k < n; k++) emitSap(c, cat === "explore", cat, cat === "bash" ? 1.5 : 1);
+  emitWave(g.x, g.y, cat === "spawn" ? 260 : 150, 1500, 0.6);
+  if (cat === "edit") for (let k = 0; k < 8; k++) emitSpore(g.x, g.y, c.hue + 25, 1);
+  caption(c, ev.d || ev.tool);
+}
+
+// heartbeat and steady flow, so the network moves even when no events arrive
+function ambient(now, dt) {
+  for (const c of cols.values()) {
+    if (c.dead || c.removed) continue;
+    const act = c.active;
+    if (now >= c.nextBeat) {
+      emitWave(c.cx, c.cy, act ? 340 : 220, act ? 2800 : 3600, act ? 0.75 : 0.45);
+      c.beat = now; c.nextBeat = now + (act ? 3000 : 7000) + Math.random() * 2500;
+    }
+    c.sapAcc += dt * (act ? 4 : 1);
+    while (c.sapAcc >= 1) { c.sapAcc--; emitSap(c, Math.random() < 0.35, "sap"); }
+    c.sporeAcc += dt * (act ? 3.5 : 0.8);
+    while (c.sporeAcc >= 1) {
+      c.sporeAcc--;
+      const tp = c.tips.length ? c.tips[Math.floor(Math.random() * c.tips.length)] : c.lastGrow;
+      emitSpore(tp.x, tp.y, c.hue);
+    }
+  }
+}
+
+// parent → child links: a faint curve with packets travelling from the delegator to the delegate
+function drawLinks(now) {
+  for (const c of cols.values()) {
+    const p = c.parent;
+    if (!p || p.removed || c.removed || c.dead) continue;
+    const dx = c.cx - p.cx, dy = c.cy - p.cy, len = Math.hypot(dx, dy) || 1;
+    const mx = (p.cx + c.cx) / 2 - dy / len * len * 0.18, my = (p.cy + c.cy) / 2 + dx / len * len * 0.18;
+    ctx.globalAlpha = 0.1; ctx.strokeStyle = hsl(c.hue, 70, 65, 1); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(p.cx, p.cy); ctx.quadraticCurveTo(mx, my, c.cx, c.cy); ctx.stroke();
+    const period = c.active ? 2400 : 6000, spr = sprite(c.hue);
+    for (let k = 0; k < 2; k++) {
+      const u = ((now + k * period / 2 + c.oid * 777) % period) / period, v = 1 - u;
+      const x = v * v * p.cx + 2 * v * u * mx + u * u * c.cx, y = v * v * p.cy + 2 * v * u * my + u * u * c.cy;
+      ctx.globalAlpha = (c.active ? 0.7 : 0.3) * Math.sin(u * Math.PI);
+      ctx.drawImage(spr, x - 5, y - 5, 10, 10);
+    }
+  }
+}
+
+// measurement: open with #perf to show fps and JS ms per frame
+const PERF = location.hash.includes("perf");
+const perf = { n: 0, js: 0, jsMax: 0, gap: 0, t0: 0, out: "" };
+window.__perf = perf;
+
+// ---------- hover and tooltip ----------
+const tipEl = document.getElementById("tip");
+let mouse = null, lastMove = 0, hovered = null, hlKey = null, hlSegs = -1, lastTipUpdate = 0, lastHl = 0;
+addEventListener("mousemove", (e) => { mouse = { x: e.clientX, y: e.clientY }; lastMove = performance.now(); document.body.classList.remove("idle"); });
+document.addEventListener("mouseleave", () => { mouse = null; });
+
+function colonyAt(x, y) {
+  for (const c of cols.values()) if (c.alpha > 0.05 && Math.hypot(c.cx - x, c.cy - y) < 14) return c;
+  const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
+  let best = null, bd = 1e9;
+  for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+    const gx_ = cx + dx, gy = cy + dy;
+    if (gx_ < 0 || gy < 0 || gx_ >= GW || gy >= GH) continue;
+    const o = grid[gy * GW + gx_];
+    if (!o) continue;
+    const c = byOid[o];
+    if (!c || c.removed || c.alpha < 0.05) continue;
+    const d = dx * dx + dy * dy;
+    if (d < bd) { bd = d; best = c; }
+  }
+  return best;
+}
+function renderHighlight(c) {
+  hlx.clearRect(0, 0, W, H);
+  hlx.globalCompositeOperation = "lighter"; hlx.lineCap = "round";
+  hlx.strokeStyle = hsl(c.hue, 85, 72, 0.75);
+  for (const w of [0.7, 1.0, 1.1, 1.2, 1.7]) {
+    hlx.lineWidth = w + 0.6; hlx.beginPath();
+    for (let j = 0; j < c.segs.length; j += 5) if (c.segs[j + 4] === w) { hlx.moveTo(c.segs[j], c.segs[j + 1]); hlx.lineTo(c.segs[j + 2], c.segs[j + 3]); }
+    hlx.stroke();
+  }
+  hlKey = c.key; hlSegs = c.segs.length;
+}
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+function fmtDur(ms) {
+  if (!(ms >= 0)) return "—";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + " s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + " min";
+  return Math.floor(m / 60) + " h " + (m % 60) + " min";
+}
+function prettyModel(m) {
+  if (!m) return "—";
+  const x = /claude-([a-z]+)-(\d+)-(\d+)/.exec(m);
+  return x ? x[1][0].toUpperCase() + x[1].slice(1) + " " + x[2] + "." + x[3] : m;
+}
+const EFFORT = { low: "low", medium: "medium", high: "high", xhigh: "extra high", max: "max" };
+function colonyLabel(c) {
+  const m = sessions.get(c.sid) || {};
+  if (c.agent === null) return m.name || "agent";
+  const a = ((m.info || {}).agents || {})[c.agent] || {};
+  return a.desc || "subagent";
+}
+function fillTip(c) {
+  const m = sessions.get(c.sid) || {}, info = m.info || {};
+  const proj = (m.cwd || "").split("/").filter(Boolean).pop() || "";
+  let sub, model, effort, start, end;
+  if (c.agent === null) {
+    sub = [c.parent ? "spawned by " + colonyLabel(c.parent) : "", proj].filter(Boolean).join(" · ");
+    model = (info.main || {}).model; effort = (info.main || {}).effort;
+    start = m.started; end = m.alive ? Date.now() : m.deadAt;
+  } else {
+    const a = (info.agents || {})[c.agent] || {};
+    const type = a.type && a.type !== "general-purpose" ? a.type.replace("workflow-subagent", "workflow") : "";
+    sub = (type ? type + " · " : "") + "of " + (m.name || "");
+    model = a.model; effort = a.effort;
+    start = a.first; end = c.dead ? a.last : Date.now();
+  }
+  const state = c.dead ? ["done", "finished"] : c.active ? ["working", "working"] : ["idle", "idle"];
+  const lvl = EFFORT_LEVEL[effort] || 0;
+  const pips = Array.from({ length: 5 }, (_, i) => `<i class="${i < lvl ? "lit" : ""}"></i>`).join("");
+  tipEl.innerHTML =
+    `<div class="tt" style="--hue:${Math.round(c.hue)}">` +
+    `<div class="top"><span class="tag">${c.agent === null ? "agent" : "subagent"}</span><span class="status ${state[0]}">${state[1]}</span></div>` +
+    `<div class="title">${esc(colonyLabel(c))}</div>` +
+    `<div class="sub">${esc(sub)}</div>` +
+    `<div class="details">` +
+    `<span class="model">${CC_MARK}${esc(prettyModel(model))}</span>` +
+    `<span><span class="pips">${pips}</span>${esc(EFFORT[effort] || effort || "—")}</span>` +
+    `<span class="muted">${c.dead ? "ran for" : "running"} ${esc(fmtDur(end - start))}</span>` +
+    `</div></div>`;
+}
+// Claude Code mark (simple-icons, CC0)
+const CC_MARK = '<svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10.5h3v3h-3v3h-1.5v3H18v-3h-1.5v3H15v-3H9v3H7.5v-3H6v3H4.5v-3H3v-3H0v-3h3v-6h18Zm-15 0h1.5v-3H6Zm10.5 0H18v-3h-1.5z"/></svg>';
+const EFFORT_LEVEL = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+function placeTip() {
+  const r = tipEl.getBoundingClientRect();
+  let x = mouse.x + 18, y = mouse.y + 18;
+  if (x + r.width > W - 8) x = mouse.x - r.width - 18;
+  if (y + r.height > H - 8) y = mouse.y - r.height - 18;
+  tipEl.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px)`;
+}
+function updateHover(now) {
+  if (mouse && now - lastMove > 4000) { document.body.classList.add("idle"); mouse = null; }
+  const c = mouse ? colonyAt(mouse.x, mouse.y) : null;
+  if (c !== hovered) { hovered = c; lastTipUpdate = 0; }
+  if (!hovered) { tipEl.classList.remove("on"); return; }
+  if (hlKey !== hovered.key || (hovered.segs.length !== hlSegs && now - lastHl > 1000)) { renderHighlight(hovered); lastHl = now; }
+  if (now - lastTipUpdate > 500) { fillTip(hovered); lastTipUpdate = now; }
+  placeTip();
+  tipEl.classList.add("on");
+}
+
+// ---------- network ----------
+function resetAll() {
+  cols.clear(); sessions.clear(); byOid.length = 1; grid.fill(0); spawns.length = 0; particles.length = 0;
+  saps.length = 0; spores.length = 0; waves.length = 0; captions.clear();
+}
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.type === "snapshot") {
+      resetAll();
+      const items = [];
+      for (const { plant, events } of msg.plants) {
+        sessions.set(plant.id, plant);
+        items.push({ t: plant.started || (events[0] && events[0].t) || 0, sid: plant.id, birth: true });
+        for (const e of events) items.push({ t: e.t, sid: plant.id, ev: e });
+      }
+      items.sort((a, b) => a.t - b.t);
+      replaying = true;
+      for (const it of items) {
+        if (it.birth) colonyFor(it.sid, null, it.t);
+        else { apply(it.sid, it.ev); }
+        // grow in time order, so colonies compete the way they did live
+        for (const c of cols.values()) while (c.energy > 0) { c.energy--; step(c); }
+      }
+      replaying = false;
+      rebuild();
+    } else if (msg.type === "plant" || msg.type === "meta") {
+      const prev = sessions.get(msg.plant.id);
+      sessions.set(msg.plant.id, msg.plant);
+      if (!prev) colonyFor(msg.plant.id, null, Date.now());
+      if (prev && prev.alive !== msg.plant.alive) needRebuild = true;
+    } else if (msg.type === "event") {
+      if (!sessions.has(msg.id)) return;
+      apply(msg.id, msg.ev);
+    } else if (msg.type === "gone") {
+      sessions.delete(msg.id);
+      for (const c of cols.values()) if (c.sid === msg.id) {
+        c.removed = true; cols.delete(c.key);
+        for (let i = 0; i < grid.length; i++) if (grid[i] === c.oid) grid[i] = 0;
+      }
+      needRebuild = true;
+    }
+  };
+  es.onerror = () => { es.close(); setTimeout(connect, 2000); };
+}
+
+// ---------- frame ----------
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const jsStart = performance.now();
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  // smooth growth: energy is spent a little at a time
+  for (const c of cols.values()) {
+    if (c.energy <= 0) continue;
+    const n = Math.min(c.energy, 1 + Math.ceil(c.energy * 0.05));
+    for (let k = 0; k < n; k++) step(c);
+    c.energy -= n;
+  }
+  // dead colonies fade out (re-render every 5 s while any are fading)
+  let fading = false;
+  for (const c of cols.values()) if (c.dead && c.alpha > 0.01) { fading = true; break; }
+  if ((needRebuild && now - lastRebuild > 1500) || (fading && now - lastRebuild > 5000)) rebuild();
+
+  if (trailDirty && now - lastGlow > 120) { updateGlow(); lastGlow = now; }
+  updateHover(now);
+  ambient(now, dt);
+
+  const t = now / 1000;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
+  ctx.drawImage(base, 0, 0);
+  ctx.globalCompositeOperation = "lighter";
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "low";
+  // breathing: the glow rises and falls slowly
+  ctx.globalAlpha = 0.8 + 0.18 * Math.sin(t * 0.42); ctx.drawImage(glow, 0, 0, W, H);
+  drawWaves(now);
+  drawLinks(now);
+  drawSpores(dt, t);
+  drawSaps(dt);
+  if (hovered) {
+    ctx.globalAlpha = 0.55 + 0.2 * Math.sin(t * 3);
+    ctx.drawImage(hl, 0, 0);
+    if (hovered.parent && !hovered.parent.removed) {
+      ctx.globalAlpha = 0.35; ctx.strokeStyle = hsl(hovered.hue, 80, 70, 0.6); ctx.lineWidth = 1;
+      ctx.setLineDash([3, 5]); ctx.beginPath(); ctx.moveTo(hovered.cx, hovered.cy); ctx.lineTo(hovered.parent.cx, hovered.parent.cy); ctx.stroke(); ctx.setLineDash([]);
+    }
+    ctx.globalAlpha = 0.8;
+    ctx.drawImage(sprite(hovered.hue), hovered.cx - 22, hovered.cy - 22, 44, 44);
+  }
+  for (const c of cols.values()) {
+    const spr = sprite(c.hue);
+    if (c.active) {
+      const pulse = c.pulse && now - c.pulse < 1200 ? 1 - (now - c.pulse) / 1200 : 0;
+      const growing = c.energy > 0 ? 1 : 0;
+      for (let k = 0; k < c.tips.length; k++) {
+        const tp = c.tips[k];
+        const a = 0.25 + 0.2 * Math.sin(t * 2.5 + k * 1.7 + c.oid) + 0.35 * growing + 0.3 * pulse;
+        const s = 14 + 8 * growing + 10 * pulse;
+        // the tip feels its way: it nudges back and forth along its heading and sways sideways
+        const sn = 2.5 * Math.sin(t * 3.1 + k * 2.3), sw = 1.5 * Math.sin(t * 1.9 + k);
+        const x = tp.x + Math.cos(tp.ang) * sn - Math.sin(tp.ang) * sw, y = tp.y + Math.sin(tp.ang) * sn + Math.cos(tp.ang) * sw;
+        ctx.globalAlpha = clamp(a, 0, 1);
+        ctx.drawImage(spr, x - s / 2, y - s / 2, s, s);
+      }
+    }
+    if (!c.dead) {
+      // nucleus: beats with every wave it sends out
+      const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 900) : 0;
+      const s = (c.active ? 28 : 20) * (1 + 0.6 * b);
+      ctx.globalAlpha = (c.active ? 0.18 + 0.08 * Math.sin(t * 1.3 + c.oid) : 0.1 + 0.06 * Math.sin(t * 0.6 + c.oid)) + 0.5 * b;
+      ctx.drawImage(spr, c.cx - s / 2, c.cy - s / 2, s, s);
+    }
+    for (let k = c.fruits.length - 1; k >= 0 && k >= c.fruits.length - 6; k--) {
+      const f = c.fruits[k], age = now - f.t;
+      if (age > 4000) break;
+      const p = age / 4000;
+      ctx.globalAlpha = 0.9 * (1 - p); const s = 14 + 36 * p;
+      ctx.drawImage(sprite(f.hue), f.x - s / 2, f.y - s / 2, s, s);
+    }
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const q = particles[i], p = (now - q.t0) / q.dur;
+    if (p >= 1) { particles.splice(i, 1); continue; }
+    const e = 1 - Math.pow(1 - p, 3);
+    const x = q.x0 + (q.x1 - q.x0) * e + Math.sin(p * Math.PI) * (q.y1 - q.y0) * 0.15;
+    const y = q.y0 + (q.y1 - q.y0) * e - Math.sin(p * Math.PI) * (q.x1 - q.x0) * 0.15;
+    ctx.globalAlpha = 0.9 * (1 - p * 0.6);
+    ctx.drawImage(sprite(q.hue), x - 6, y - 6, 12, 12);
+  }
+  drawCaptions(now);
+  ctx.globalAlpha = 1;
+  if (PERF) {
+    const js = performance.now() - jsStart;
+    perf.n++; perf.js += js; perf.jsMax = Math.max(perf.jsMax, js);
+    if (!perf.t0) perf.t0 = now;
+    if (now - perf.t0 >= 2000) {
+      perf.out = `${(perf.n * 1000 / (now - perf.t0)).toFixed(0)} fps · js ${(perf.js / perf.n).toFixed(2)} ms (max ${perf.jsMax.toFixed(1)}) · ${saps.length} sap · ${spores.length} spores · ${waves.length} waves`;
+      perf.n = 0; perf.js = 0; perf.jsMax = 0; perf.t0 = now;
+    }
+    ctx.globalCompositeOperation = "source-over"; ctx.fillStyle = "#9fb3c8"; ctx.font = "12px ui-monospace, monospace";
+    ctx.fillText(perf.out, 12, 20);
+  }
+}
+
+connect();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

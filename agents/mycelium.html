@@ -35,6 +35,16 @@
   .tt .pips i { display: block; width: 5px; height: 5px; border-radius: 50%; background: #475064; }
   .tt .pips i.lit { background: var(--accent); box-shadow: 0 0 7px var(--accent); }
   .tt .muted { color: #a3adbf; }
+  .tt .now { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; color: var(--accent); font-size: 12.5px; }
+  .tt .now svg { flex: none; margin-top: 1px; }
+  .tt .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 10px; margin-top: 14px; }
+  .tt .metric b { display: block; font-size: 15px; font-weight: 650; letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tt .metric span { font-size: 10px; color: #8f9ab0; text-transform: uppercase; letter-spacing: .1em; }
+  .tt .bar { height: 3px; border-radius: 2px; background: #ffffff14; margin-top: 5px; overflow: hidden; }
+  .tt .bar i { display: block; height: 100%; border-radius: 2px; background: var(--c, var(--accent)); box-shadow: 0 0 6px var(--c, var(--accent)); }
+  .tt .kids { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 12px; font-size: 12px; color: var(--accent); }
+  .tt .kids i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 6px currentColor; }
+  .tt .kids span { margin-left: 4px; }
 </style>
 </head>
 <body>
@@ -134,7 +144,8 @@ const STY = {
   spawn: { len: 7, jit: 0.5, branch: 0.25, w: 1.2 },
 };
 const ENERGY = { explore: 5, bash: 7, edit: 4, other: 3, spawn: 5 };
-// a colony idle for HIDE_MS or more disappears (fading over FADE_MS) until it works again;
+// a colony idle for HIDE_MS or more disappears (fading out over FADE_MS) until it works again;
+// a new colony, or one that works again, fades in over FADE_MS;
 // a subagent that never closed its turn (killed mid-tool) counts as idle after SUB_STALE_MS
 const MAXTIPS = 10, HIDE_MS = 10e3, FADE_MS = 1500, SUB_STALE_MS = 10 * 60e3;
 const byOid = [null];
@@ -153,13 +164,25 @@ class Colony {
     this.segs = []; this.fruits = []; this.stains = [];
     this.tips = []; this.energy = 0; this.style = "other"; this.rr = 0;
     this.lastEv = 0; this.lastGrow = { x, y }; this.pulse = 0; this.born = performance.now();
-    this.removed = false; this.drawnAlpha = 1;
+    // vis: linear fade progress (0 hidden, 1 shown), moved towards its target every frame
+    this.removed = false; this.gone = false; this.vis = 0; this.drawnAlpha = 0;
     // life: paths of retired tips (where sap keeps flowing) and effect timers
     this.veins = []; this.beat = 0; this.nextBeat = performance.now() + this.r() * 4000;
     this.sporeAcc = 0; this.sapAcc = 0;
-    grid[cellOf(x, y)] = this.oid;
-    const n = 3 + Math.floor(this.r() * 3);
-    for (let i = 0; i < n; i++) this.tips.push({ x, y, ang: (i / n) * TAU + this.r(), path: [x, y] });
+    this.act = null; this.prevAct = null; this.actAt = 0; this.bumpAt = 0; this.desc = ""; this.flashIn = 0; this.flashLast = 0;
+    // intensity (0..1, smoothed) from tokens per minute, CPU of the process tree and event rate
+    this.I = 0; this.tokI = 0; this.cpuI = 0; this.evRate = 0; this.emberAcc = 0;
+    // delegation: leaves on the hyphae and the children working right now
+    this.leaves = []; this.leafAcc = 0; this.spawnKind = "leaf"; this.kidList = []; this.wasActive = null;
+    // a subagent is a mushroom on its parent's hyphae: no hyphae of its own, it grows as it works
+    this.mush = !!agent; this.base = { x, y }; this.work = 0; this.gs = 0; this.capS = 0;
+    this.side = hash(key) & 1 ? 1 : -1; this.ph = (hash(key) % 628) / 100;
+    this.spots = this.mush ? [[-0.42, 0.5, 0.13], [0.12, 0.74, 0.1], [0.5, 0.34, 0.12]].map(([a, b, z]) => [a + (this.r() - 0.5) * 0.2, b, z]) : [];
+    if (!this.mush) {
+      grid[cellOf(x, y)] = this.oid;
+      const n = 3 + Math.floor(this.r() * 3);
+      for (let i = 0; i < n; i++) this.tips.push({ x, y, ang: (i / n) * TAU + this.r(), path: [x, y] });
+    }
   }
   // ms timestamp since which this colony has been idle, or null while it works
   get idleSince() {
@@ -179,15 +202,17 @@ class Colony {
   }
   // hidden: idle for HIDE_MS or more
   get dead() { const s = this.idleSince; return s !== null && Date.now() - s >= HIDE_MS; }
-  get alpha() {
-    const s = this.idleSince;
-    return s === null ? 1 : clamp(1 - (Date.now() - s - HIDE_MS) / FADE_MS, 0, 1);
+  get alpha() { const v = this.vis; return v * v * (3 - 2 * v); } // smoothstep
+  // fade in while it should be shown, fade out while hidden or gone
+  fade(dt) {
+    const target = this.gone || this.dead ? 0 : 1, d = dt * 1000 / FADE_MS;
+    this.vis = clamp(target, this.vis - d, this.vis + d);
   }
   get active() { return this.idleSince === null; }
 }
 const yieldable = (o) => { const c = byOid[o]; return !c || c.removed || (c.dead && c.alpha < 0.25); };
 
-function liveCount() { let n = 0; for (const c of cols.values()) if (!c.dead) n++; return Math.max(1, n); }
+function liveCount() { let n = 0; for (const c of cols.values()) if (!c.dead && !c.mush) n++; return Math.max(1, n); }
 function quota() { return clamp(Math.floor((GW * GH * 0.85 / liveCount()) * 1.5), 250, 30000); }
 
 // the cell farthest from anything occupied (BFS distance transform)
@@ -244,7 +269,11 @@ function colonyFor(sid, agent, t) {
     if (parent) { parent.used = true; parent = cols.get(parent.key) || null; }
   }
   let p, hue;
-  if (parent) {
+  if (agent) {
+    p = placeMushroom(parent);
+    const hk = hash(key);
+    hue = (parent.hue + (hk & 1 ? 1 : -1) * (45 + (hk >> 1) % 50) + 360) % 360;
+  } else if (parent) {
     p = freestPoint(parent.lastGrow.x, parent.lastGrow.y, 0.35);
     hue = (parent.hue + (hash(key) % 70) - 35 + 360) % 360;
   } else {
@@ -253,13 +282,19 @@ function colonyFor(sid, agent, t) {
   }
   c = new Colony(key, sid, agent || null, p.x, p.y, hue, parent);
   cols.set(key, c);
-  drawNucleus(tx, c);
-  if (parent && !replaying) particles.push({ x0: parent.lastGrow.x, y0: parent.lastGrow.y, x1: p.x, y1: p.y, t0: performance.now(), dur: 1400, hue });
+  if (c.mush) {
+    c.cy = p.y - 8;
+    if (!replaying) { emitWave(p.x, p.y, 130, 1400, 0.8); for (let k = 0; k < 10; k++) emitSpore(p.x, p.y, hue, 1); }
+  } else {
+    drawNucleus(tx, c);
+    if (parent && !replaying) particles.push({ x0: parent.lastGrow.x, y0: parent.lastGrow.y, x1: p.x, y1: p.y, t0: performance.now(), dur: 1400, hue });
+  }
   return c;
 }
 
 // ---------- growth ----------
 function step(c) {
+  if (c.mush) { c.work++; return; }
   const st = STY[c.style] || STY.other, r = c.r;
   if (!c.tips.length && !reseed(c)) { c.energy = 0; return; }
   const i = c.rr++ % c.tips.length, tip = c.tips[i];
@@ -278,7 +313,7 @@ function step(c) {
   }
   if (!best || (bestScore < 0.7 && r() < 0.45)) { retireTip(c, i); return; }
   c.segs.push(tip.x, tip.y, best.nx, best.ny, st.w);
-  if (!replaying) drawSeg(tx, c, tip.x, tip.y, best.nx, best.ny, st.w, 1);
+  if (!replaying) drawSeg(tx, c, tip.x, tip.y, best.nx, best.ny, st.w, c.alpha);
   const ci = cellOf(best.nx, best.ny), mi = cellOf((tip.x + best.nx) / 2, (tip.y + best.ny) / 2);
   if (grid[ci] === 0 || yieldable(grid[ci])) grid[ci] = c.oid;
   if (grid[mi] === 0 || yieldable(grid[mi])) grid[mi] = c.oid;
@@ -330,24 +365,30 @@ function apply(sid, ev) {
   const c = colonyFor(sid, ev.a || null, ev.t);
   c.lastEv = replaying ? ev.t : Date.now();
   const r = c.r;
-  if (!replaying) liven(c, ev);
+  if (!replaying) { liven(c, ev); c.evRate += ev.k === "text" ? 0.5 : 1; }
+  setAction(c, evAction(ev), ev.k === "tool" ? ev.d || ev.tool : "");
   if (ev.k === "text") { c.pulse = performance.now(); c.energy += 1; return; }
   if (ev.k === "err") {
+    if (c.mush) return;
     const s = { x: c.lastGrow.x, y: c.lastGrow.y, rad: 4 + r() * 4 };
-    c.stains.push(s); if (!replaying) drawStain(tx, s, 1);
+    c.stains.push(s); if (!replaying) drawStain(tx, s, c.alpha);
     return;
   }
   if (ev.k === "prompt") {
-    for (let k = 0; k < 2; k++) if (c.tips.length < MAXTIPS) c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] });
+    if (!c.mush) for (let k = 0; k < 2; k++) if (c.tips.length < MAXTIPS) c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] });
     c.energy += 12; c.style = "spawn"; return;
   }
   const cat = category(ev.tool);
   c.style = cat; c.energy += ENERGY[cat] || 3;
-  if (cat === "edit") {
+  if (cat === "edit" && !c.mush) {
     const f = { x: c.lastGrow.x, y: c.lastGrow.y, s: 1.6 + r() * 1.8, hue: c.hue + 25, t: replaying ? 0 : performance.now() };
-    c.fruits.push(f); if (!replaying) drawFruit(tx, f, 1);
+    c.fruits.push(f); if (!replaying) drawFruit(tx, f, c.alpha);
   }
   if (cat === "spawn") {
+    // delegating grows leaves; a workflow grows trifoliate ones
+    const kind = /workflow/i.test(ev.tool || "") ? "wf" : "leaf";
+    c.spawnKind = kind;
+    for (let k = 0; k < (kind === "wf" ? 3 : 2); k++) addLeaf(c, kind);
     if (isDelegate(ev.tool)) spawns.push({ t: ev.t, sid, key: c.key, used: false });
     if (spawns.length > 200) spawns.shift();
     if (!replaying) for (let k = 0; k < 6; k++) {
@@ -361,9 +402,10 @@ function apply(sid, ev) {
 function drawSeg(g, c, x1, y1, x2, y2, w, a) {
   trailDirty = true;
   g.globalCompositeOperation = "lighter";
-  g.strokeStyle = hsl(c.hue, 70, 58, 0.38 * a); g.lineWidth = w; g.lineCap = "round";
+  g.strokeStyle = segColor(c, a); g.lineWidth = w; g.lineCap = "round";
   g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
 }
+const segColor = (c, a) => hsl(c.hue, 70, 58, 0.38 * a);
 function drawNucleus(g, c) {
   g.globalCompositeOperation = "lighter";
   g.fillStyle = hsl(c.hue, 80, 70, 0.5 * c.alpha); g.beginPath(); g.arc(c.cx, c.cy, 2.5, 0, TAU); g.fill();
@@ -389,12 +431,12 @@ function rebuild() {
     const a = c.drawnAlpha = c.alpha;
     if (a <= 0.01) continue;
     for (const w of [0.7, 1.0, 1.1, 1.2, 1.7]) {
-      tx.strokeStyle = hsl(c.hue, 70, 58, 0.38 * a); tx.lineWidth = w; tx.beginPath();
+      tx.strokeStyle = segColor(c, a); tx.lineWidth = w; tx.beginPath();
       let any = false;
       for (let j = 0; j < c.segs.length; j += 5) if (c.segs[j + 4] === w) { tx.moveTo(c.segs[j], c.segs[j + 1]); tx.lineTo(c.segs[j + 2], c.segs[j + 3]); any = true; }
       if (any) tx.stroke();
     }
-    drawNucleus(tx, c);
+    if (!c.mush) drawNucleus(tx, c);
     for (const f of c.fruits) drawFruit(tx, f, a);
   }
   for (const c of cols.values()) if (c.alpha > 0.01) for (const s of c.stains) drawStain(tx, s, c.alpha);
@@ -408,7 +450,7 @@ const TINT = { explore: -22, edit: 28, bash: 8, spawn: 45, other: 0, text: -8, p
 const now0 = () => performance.now();
 
 // sap: sparks that run along a tip's path (or a vein), outwards or back to the nucleus
-const saps = [], SAP_MAX = 220;
+const saps = [], SAP_MAX = 320;
 function emitSap(c, inward, kind, speed = 1) {
   if (saps.length >= SAP_MAX) return;
   const nt = c.tips.length, total = nt + c.veins.length;
@@ -475,7 +517,7 @@ function drawWaves(now) {
 }
 
 // spores: motes released by the tips that drift on a slow flow field
-const spores = [], SPORE_MAX = 260;
+const spores = [], SPORE_MAX = 320;
 function emitSpore(x, y, hue, burst = 0) {
   if (spores.length >= SPORE_MAX) return;
   const a = Math.random() * TAU, v = burst ? 20 + Math.random() * 30 : 4 + Math.random() * 6;
@@ -486,46 +528,516 @@ function drawSpores(dt, t) {
     const s = spores[i];
     s.t += dt;
     if (s.t > s.life) { spores.splice(i, 1); continue; }
-    const a = 1.8 * Math.sin(s.x * 0.0029 + t * 0.07) + 1.8 * Math.cos(s.y * 0.0034 - t * 0.05);
-    const k = Math.min(1, dt * 0.7);
-    s.vx += (Math.cos(a) * 9 - s.vx) * k; s.vy += (Math.sin(a) * 9 - 3 - s.vy) * k;
+    if (s.ember) { s.vx += Math.sin(t * 3 + i) * 30 * dt; s.vy -= 10 * dt; }
+    else {
+      const a = 1.8 * Math.sin(s.x * 0.0029 + t * 0.07) + 1.8 * Math.cos(s.y * 0.0034 - t * 0.05);
+      const k = Math.min(1, dt * 0.7);
+      s.vx += (Math.cos(a) * 9 - s.vx) * k; s.vy += (Math.sin(a) * 9 - 3 - s.vy) * k;
+    }
     s.x += s.vx * dt; s.y += s.vy * dt;
     const p = s.t / s.life;
-    ctx.globalAlpha = 0.7 * Math.min(1, s.t * 2) * (1 - p) * (0.75 + 0.25 * Math.sin(t * 4 + i));
+    ctx.globalAlpha = (s.ember ? 0.95 : 0.7) * Math.min(1, s.t * 2) * (1 - p) * (0.75 + 0.25 * Math.sin(t * (s.ember ? 11 : 4) + i));
     ctx.drawImage(sprite(s.hue), s.x - s.sz / 2, s.y - s.sz / 2, s.sz, s.sz);
   }
 }
 
-// captions: what each colony just did, floating briefly next to its tip
-const captions = new Map(), CAPTION_MS = 5200, CAPTION_MAX = 7;
-ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
-function caption(c, text) {
-  if (!text) return;
-  text = String(text).replace(/\s+/g, " ").trim();
-  if (text.length > 56) text = text.slice(0, 55) + "…";
-  captions.delete(c.key);
-  if (captions.size >= CAPTION_MAX) captions.delete(captions.keys().next().value);
-  ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
-  const w = ctx.measureText(text).width;
-  const x = clamp(c.lastGrow.x + 12, 8, W - w - 8), y = clamp(c.lastGrow.y - 10, 20, H - 8);
-  captions.set(c.key, { c, text, x, y, t0: now0() });
+// embers: a process tree burning CPU sends warm motes up from the nucleus
+function emitEmber(c) {
+  if (spores.length >= SPORE_MAX) return;
+  const r = Math.random;
+  spores.push({ x: c.cx + (r() - 0.5) * 22, y: c.cy - 6 - r() * 8, vx: (r() - 0.5) * 12, vy: -(26 + r() * 30),
+                hue: 22 + r() * 24, t: 0, life: 1.4 + r() * 1.4, sz: 5 + r() * 5, ember: true });
 }
-function drawCaptions(now) {
-  if (!captions.size) return;
-  ctx.globalCompositeOperation = "source-over";
-  ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
-  for (const [k, cp] of captions) {
-    const age = now - cp.t0;
-    if (age > CAPTION_MS || cp.c.removed) { captions.delete(k); continue; }
-    const p = age / CAPTION_MS;
-    ctx.globalAlpha = 0.9 * Math.min(1, age / 300) * Math.min(1, (CAPTION_MS - age) / 1500) * cp.c.alpha;
-    ctx.fillStyle = hsl(cp.c.hue, 85, 84);
-    ctx.fillText(cp.text, cp.x, cp.y - 16 * p);
+
+// ---------- leaves: a colony that delegates (subagents, workflows) grows foliage ----------
+const LEAF_PER = 26, FALL_MAX = 48, falling = [];
+const leafBase = (() => {
+  const s = document.createElement("canvas"); s.width = 32; s.height = 16;
+  const g = s.getContext("2d"), gr = g.createLinearGradient(0, 0, 32, 0);
+  gr.addColorStop(0, "rgba(255,255,255,0.95)"); gr.addColorStop(1, "rgba(255,255,255,0.4)");
+  g.fillStyle = gr; g.beginPath(); g.moveTo(1, 8);
+  g.bezierCurveTo(8, -1, 22, 0, 31, 8); g.bezierCurveTo(22, 16, 8, 17, 1, 8); g.fill();
+  // midrib and veins cut out of the blade
+  g.globalCompositeOperation = "destination-out"; g.strokeStyle = "rgba(0,0,0,0.65)"; g.lineWidth = 0.9;
+  g.beginPath(); g.moveTo(2, 8); g.lineTo(28, 8);
+  for (const x of [8, 14, 20]) { g.moveTo(x, 8); g.lineTo(x + 4, 4.2); g.moveTo(x, 8); g.lineTo(x + 4, 11.8); }
+  g.stroke();
+  return s;
+})();
+const leafTint = new Map();
+function leafSprite(hue) {
+  const hk = Math.round((((hue % 360) + 360) % 360) / 10);
+  let t = leafTint.get(hk);
+  if (!t) {
+    t = document.createElement("canvas"); t.width = 32; t.height = 16;
+    const g = t.getContext("2d");
+    g.drawImage(leafBase, 0, 0); g.globalCompositeOperation = "source-in";
+    g.fillStyle = hsl(hk * 10, 80, 66); g.fillRect(0, 0, 32, 16);
+    leafTint.set(hk, t);
+  }
+  return t;
+}
+// a leaf on a recent hypha, at an angle off it, alternating sides
+function addLeaf(c, kind) {
+  const n = c.segs.length / 5;
+  if (n < 4) return;
+  const r = Math.random, j = (n - 1 - Math.floor(r() * r() * Math.min(n, 500))) * 5;
+  const x1 = c.segs[j], y1 = c.segs[j + 1], x2 = c.segs[j + 2], y2 = c.segs[j + 3];
+  const side = r() < 0.5 ? -1 : 1, wf = kind === "wf";
+  c.leaves.push({
+    x: (x1 + x2) / 2, y: (y1 + y2) / 2, ang: Math.atan2(y2 - y1, x2 - x1) + side * (0.6 + r() * 0.5),
+    len: wf ? 13 + r() * 5 : 11 + r() * 7, hue: c.hue + (wf ? -40 : 32) + (r() - 0.5) * 20, kind,
+    t0: replaying ? -1 : now0(), ph: r() * TAU,
+  });
+  if (c.leaves.length > LEAF_PER) {
+    // the oldest leaf comes off and falls
+    const o = c.leaves.shift();
+    if (!replaying && falling.length < FALL_MAX && c.alpha > 0.05)
+      falling.push({ x: o.x, y: o.y, ang: o.ang, len: o.len, hue: o.hue, kind: o.kind, ph: o.ph,
+                     vx: (r() - 0.5) * 10, vy: 8 + r() * 8, spin: (r() - 0.5) * 2.4, t: 0, life: 3.5 + r() * 2 });
+  }
+}
+function blitLeaf(spr, x, y, ang, L) {
+  const k = L / 32, co = Math.cos(ang) * k, si = Math.sin(ang) * k;
+  ctx.setTransform(co, si, -si, co, x, y);
+  ctx.drawImage(spr, 0, -8);
+}
+function drawLeaf(x, y, ang, L, hue, kind) {
+  const spr = leafSprite(hue);
+  if (kind === "wf") for (let k = -1; k <= 1; k++) blitLeaf(spr, x, y, ang + k * 0.6, L * (k ? 0.72 : 1));
+  else blitLeaf(spr, x, y, ang, L);
+}
+const easeOutBack = (p) => 1 + 2.70158 * Math.pow(p - 1, 3) + 1.70158 * Math.pow(p - 1, 2);
+function drawLeaves(now, t, dt) {
+  for (const c of cols.values()) {
+    const ca = c.alpha;
+    if (ca <= 0.01 || !c.leaves.length) continue;
+    // while its children work, the foliage sways more and glows
+    const busy = c.kidList.length > 0, amp = busy ? 0.3 : 0.12;
+    const glow = busy ? 0.8 + 0.2 * Math.sin(t * 2.2 + c.oid) : 0.55;
+    for (const lf of c.leaves) {
+      const g = lf.t0 < 0 ? 1 : easeOutBack(Math.min(1, (now - lf.t0) / 800));
+      if (g <= 0.02) continue;
+      ctx.globalAlpha = ca * glow;
+      drawLeaf(lf.x, lf.y, lf.ang + amp * Math.sin(t * 1.7 + lf.ph), lf.len * g, lf.hue, lf.kind);
+    }
+  }
+  for (let i = falling.length - 1; i >= 0; i--) {
+    const f = falling[i];
+    f.t += dt;
+    if (f.t > f.life) { falling.splice(i, 1); continue; }
+    f.x += (f.vx + Math.sin(f.t * 2.4 + f.ph) * 14) * dt; f.y += f.vy * dt; f.ang += f.spin * dt;
+    ctx.globalAlpha = 0.6 * (1 - f.t / f.life);
+    drawLeaf(f.x, f.y, f.ang, f.len, f.hue, f.kind);
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+// ---------- mushrooms: each subagent is a fruiting body on its parent's hyphae ----------
+// it sprouts near where the parent was working, grows with the work it does, glows with its
+// intensity, and when it finishes it releases its spores and wilts
+const MUSH_MIN = 9, MUSH_MAX = 22;
+function placeMushroom(parent) {
+  const n = parent.segs.length / 5, g = parent.lastGrow;
+  const others = [];
+  for (const k of cols.values()) if (k.mush && k.parent === parent && !k.removed && !k.dead) others.push(k.base);
+  let best = null, bs = -1e9;
+  for (let i = Math.max(0, n - 1500); i < n; i++) {
+    const x = parent.segs[i * 5 + 2], y = parent.segs[i * 5 + 3];
+    if (y < 70 || x < 30 || x > W - 30 || y > H - 10) continue;
+    let sc = -0.5 * Math.hypot(x - g.x, y - g.y) - 0.3 * Math.abs(Math.hypot(x - parent.cx, y - parent.cy) - 90);
+    for (const o of others) { const d = Math.hypot(x - o.x, y - o.y); if (d < 70) sc -= (70 - d) * 3; }
+    if (sc > bs) { bs = sc; best = { x, y }; }
+  }
+  if (!best) { const a = Math.random() * TAU; best = { x: parent.cx + Math.cos(a) * 70, y: parent.cy + Math.sin(a) * 70 }; }
+  return best;
+}
+function capPath(cw, ch) {
+  ctx.beginPath();
+  ctx.ellipse(0, 0, cw, ch, 0, Math.PI, TAU); // the dome
+  ctx.quadraticCurveTo(0, ch * 0.3, -cw, 0);   // a slightly curved underside
+}
+function drawMushroom(c, now, t) {
+  const ca = c.alpha;
+  c.gs += (1 - Math.exp(-c.work / 90) - c.gs) * 0.03;
+  const bo = easeOutBack(clamp((now - c.born) / 1200, 0, 1)), I = c.I;
+  const S = c.capS = (MUSH_MIN + (MUSH_MAX - MUSH_MIN) * c.gs) * bo * (1 + 0.15 * I);
+  const idle = c.idleSince, wilt = idle === null ? 0 : clamp((Date.now() - idle) / HIDE_MS, 0, 1);
+  const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 700) : 0;
+  const sway = Math.sin(t * 1.2 + c.ph) * (1.5 + 2 * I) + wilt * S * 0.8 * c.side;
+  const bx = c.base.x, by = c.base.y, h = S * (1.7 - 0.5 * wilt), topX = bx + sway, topY = by - h;
+  c.cx = topX; c.cy = topY - S * 0.3; // hover and the action sphere follow the cap
+  const spr = sprite(c.hue);
+  ctx.globalCompositeOperation = "lighter";
+  // glow: brighter and wider the harder it works, with a beat
+  const gz = S * (3.2 + 4.5 * I) * (1 + 0.3 * b);
+  ctx.globalAlpha = ca * (0.22 + 0.45 * I + 0.4 * b) * (1 - 0.6 * wilt);
+  ctx.drawImage(spr, c.cx - gz / 2, c.cy - gz / 2, gz, gz);
+  // foot: hyphae gathering where it sprouts
+  ctx.globalAlpha = ca * 0.45; ctx.drawImage(spr, bx - S, by - S * 0.5, S * 2, S);
+  // stem
+  ctx.strokeStyle = hsl(c.hue, 30, 84, 1); ctx.lineWidth = Math.max(1.5, S * 0.32); ctx.lineCap = "round";
+  ctx.globalAlpha = ca * 0.6;
+  ctx.beginPath(); ctx.moveTo(bx, by); ctx.quadraticCurveTo(bx - sway * 0.3, by - h * 0.55, topX, topY); ctx.stroke();
+  // cap: tilts with the sway and droops as it wilts; dark behind so it reads over the hyphae
+  const tilt = sway * 0.04 + wilt * 0.7 * c.side, pz = 1 + 0.08 * b, co = Math.cos(tilt) * pz, si = Math.sin(tilt) * pz;
+  ctx.setTransform(co, si, -si, co, topX, topY);
+  const cw = S, ch = S * 0.78, sat = 85 - 45 * wilt;
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = ca * 0.75; ctx.fillStyle = "#04060b";
+  capPath(cw, ch); ctx.fill();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = ca * (0.5 + 0.4 * I); ctx.fillStyle = hsl(c.hue, sat, 60 - 18 * wilt, 1);
+  capPath(cw, ch); ctx.fill();
+  // gills under the cap
+  ctx.globalAlpha = ca * 0.4; ctx.strokeStyle = hsl(c.hue, sat, 82, 1); ctx.lineWidth = 0.7; ctx.beginPath();
+  for (let k = -3; k <= 3; k++) { ctx.moveTo(k * cw * 0.1, ch * 0.18); ctx.lineTo(k * cw * 0.27, ch * 0.04); }
+  ctx.stroke();
+  // rim light and glowing spots
+  ctx.globalAlpha = ca * (0.55 + 0.45 * I); ctx.strokeStyle = hsl(c.hue, 90, 86, 1); ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.ellipse(0, 0, cw, ch, 0, Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
+  ctx.fillStyle = hsl(c.hue + 30, 60, 92, 1);
+  ctx.globalAlpha = ca * (0.65 + 0.35 * Math.sin(t * (2 + 6 * I) + c.ph)) * (1 - 0.5 * wilt);
+  for (const z of c.spots) { ctx.beginPath(); ctx.arc(z[0] * cw, -z[1] * ch, z[2] * cw, 0, TAU); ctx.fill(); }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+function finished(c) {
+  const p = c.parent;
+  if (c.mush) for (let k = 0; k < 22; k++) emitSpore(c.cx + (Math.random() - 0.5) * c.capS, c.cy, c.hue + 20, 1);
+  if (p && !p.removed) { emitWave(p.cx, p.cy, 200, 1600, 0.8); p.beat = now0(); }
+}
+
+// ---------- measurement: intensity, active children ----------
+// intensity mixes tokens per minute, CPU of the session's process tree (sessions only:
+// subagents share their session's process) and the event rate; any one of them high is enough
+function measure(dt) {
+  for (const c of cols.values()) c.kidList.length = 0;
+  for (const c of cols.values()) if (c.parent && !c.parent.removed && !c.removed && c.active) c.parent.kidList.push(c);
+  const k = 1 - Math.exp(-dt / 0.9), decay = Math.exp(-dt / 8);
+  for (const c of cols.values()) {
+    const act = c.active;
+    c.evRate *= decay;
+    const st = (sessions.get(c.sid) || {}).stats;
+    const u = st ? (c.agent === null ? st.main : (st.agents || {})[c.agent]) : null;
+    const tokT = u && u.tpm ? Math.sqrt(clamp(u.tpm / 40000, 0, 1)) : 0;
+    const cpuT = c.agent === null && st && st.cpu != null ? clamp(st.cpu / 120, 0, 1) : 0;
+    c.tokI += (tokT - c.tokI) * k; c.cpuI += (cpuT - c.cpuI) * k;
+    const target = (1 - (1 - 0.85 * c.tokI) * (1 - 0.85 * c.cpuI) * (1 - 0.6 * clamp(c.evRate / 12, 0, 1))) * (act ? 1 : 0.35);
+    c.I += (target - c.I) * k;
+    // a child that just finished: the mushroom releases its spores, the parent pulses
+    if (c.parent && c.wasActive === true && !act) finished(c);
+    c.wasActive = act;
+    // foliage keeps growing while children work
+    if (c.kidList.length && !c.dead) {
+      c.leafAcc += dt * (0.45 + 0.2 * Math.min(5, c.kidList.length));
+      while (c.leafAcc >= 1) { c.leafAcc--; addLeaf(c, c.spawnKind); }
+    }
+  }
+}
+
+// meters around the nucleus: CPU on the left (amber), tokens per minute on the right (the colony's hue),
+// and one orbiting mote per child that is working right now
+const GAUGE_SPAN = Math.PI - 0.8;
+function drawMeters(now, t) {
+  ctx.lineCap = "round";
+  for (const c of cols.values()) {
+    const ca = c.alpha;
+    if (ca <= 0.01 || c.mush) continue;
+    const R = badgeR(c) * 0.62 + 8 * c.I, act = c.active;
+    const vis = ca * (act ? 1 : 0.45);
+    ctx.lineWidth = 2;
+    if (c.agent === null) {
+      const a0 = Math.PI / 2 + 0.4;
+      ctx.globalAlpha = vis * 0.14; ctx.strokeStyle = "hsl(32,90%,60%)";
+      ctx.beginPath(); ctx.arc(c.cx, c.cy, R, a0, a0 + GAUGE_SPAN); ctx.stroke();
+      if (c.cpuI > 0.01) {
+        ctx.globalAlpha = vis * (0.55 + 0.45 * c.cpuI);
+        ctx.beginPath(); ctx.arc(c.cx, c.cy, R, a0, a0 + GAUGE_SPAN * c.cpuI); ctx.stroke();
+      }
+    }
+    const b0 = Math.PI / 2 - 0.4;
+    ctx.globalAlpha = vis * 0.14; ctx.strokeStyle = hsl(c.hue, 90, 72, 1);
+    ctx.beginPath(); ctx.arc(c.cx, c.cy, R, b0 - GAUGE_SPAN, b0); ctx.stroke();
+    if (c.tokI > 0.01) {
+      ctx.globalAlpha = vis * (0.55 + 0.45 * c.tokI);
+      ctx.beginPath(); ctx.arc(c.cx, c.cy, R, b0 - GAUGE_SPAN * c.tokI, b0); ctx.stroke();
+    }
+    const kids = c.kidList.filter((k) => !k.mush), n = Math.min(kids.length, 10);
+    for (let k = 0; k < n; k++) {
+      const a = t * (0.7 + 0.15 * n) + k * TAU / n, orb = R + 9 + 2 * Math.sin(t * 2 + k);
+      ctx.globalAlpha = vis * (0.75 + 0.25 * Math.sin(t * 5 + k));
+      ctx.drawImage(sprite(kids[k].hue), c.cx + Math.cos(a) * orb - 7, c.cy + Math.sin(a) * orb - 7, 14, 14);
+    }
+  }
+}
+
+// ---------- action badges ----------
+// Each colony shows what it is doing as an icon in a circle on its nucleus.
+// Icons: Lucide (ISC) as stroked markup, Simple Icons (CC0) as filled paths.
+const ICON_SVG = {
+  "app-window": "<rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/><path d=\"M10 4v4\"/><path d=\"M2 8h20\"/><path d=\"M6 4v4\"/>",
+  "bot": "<path d=\"M12 8V4H8\"/><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\"/><path d=\"M2 14h2\"/><path d=\"M20 14h2\"/><path d=\"M15 13v2\"/><path d=\"M9 13v2\"/>",
+  "circle-help": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\"/><path d=\"M12 17h.01\"/>",
+  "circle-play": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><polygon points=\"10 8 16 12 10 16 10 8\"/>",
+  "cloud-download": "<path d=\"M12 13v8l-4-4\"/><path d=\"m12 21 4-4\"/><path d=\"M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284\"/>",
+  "cloud": "<path d=\"M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z\"/>",
+  "database": "<ellipse cx=\"12\" cy=\"5\" rx=\"9\" ry=\"3\"/><path d=\"M3 5V19A9 3 0 0 0 21 19V5\"/><path d=\"M3 12A9 3 0 0 0 21 12\"/>",
+  "file-plus": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M9 15h6\"/><path d=\"M12 18v-6\"/>",
+  "file-text": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M10 9H8\"/><path d=\"M16 13H8\"/><path d=\"M16 17H8\"/>",
+  "flask-conical": "<path d=\"M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2\"/><path d=\"M8.5 2h7\"/><path d=\"M7 16h10\"/>",
+  "folder-plus": "<path d=\"M12 10v6\"/><path d=\"M9 13h6\"/><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>",
+  "git-pull-request": "<circle cx=\"18\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><path d=\"M13 6h3a2 2 0 0 1 2 2v7\"/><line x1=\"6\" x2=\"6\" y1=\"9\" y2=\"21\"/>",
+  "globe": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20\"/><path d=\"M2 12h20\"/>",
+  "hammer": "<path d=\"m15 12-8.373 8.373a1 1 0 1 1-3-3L12 9\"/><path d=\"m18 15 4-4\"/><path d=\"m21.5 11.5-1.914-1.914A2 2 0 0 1 19 8.172V7l-2.26-2.26a6 6 0 0 0-4.202-1.756L9 2.96l.92.82A6.18 6.18 0 0 1 12 8.4V10l2 2h1.172a2 2 0 0 1 1.414.586L18.5 14.5\"/>",
+  "hourglass": "<path d=\"M5 22h14\"/><path d=\"M5 2h14\"/><path d=\"M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22\"/><path d=\"M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2\"/>",
+  "list-todo": "<rect x=\"3\" y=\"5\" width=\"6\" height=\"6\" rx=\"1\"/><path d=\"m3 17 2 2 4-4\"/><path d=\"M13 6h8\"/><path d=\"M13 12h8\"/><path d=\"M13 18h8\"/>",
+  "map": "<path d=\"M14.106 5.553a2 2 0 0 0 1.788 0l3.659-1.83A1 1 0 0 1 21 4.619v12.764a1 1 0 0 1-.553.894l-4.553 2.277a2 2 0 0 1-1.788 0l-4.212-2.106a2 2 0 0 0-1.788 0l-3.659 1.83A1 1 0 0 1 3 19.381V6.618a1 1 0 0 1 .553-.894l4.553-2.277a2 2 0 0 1 1.788 0z\"/><path d=\"M15 5.764v15\"/><path d=\"M9 3.236v15\"/>",
+  "message-square": "<path d=\"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z\"/>",
+  "mouse-pointer-click": "<path d=\"M14 4.1 12 6\"/><path d=\"m5.1 8-2.9-.8\"/><path d=\"m6 12-1.9 2\"/><path d=\"M7.2 2.2 8 5.1\"/><path d=\"M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z\"/>",
+  "octagon-x": "<path d=\"m15 9-6 6\"/><path d=\"M2.586 16.726A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2h6.624a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586z\"/><path d=\"m9 9 6 6\"/>",
+  "package": "<path d=\"M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z\"/><path d=\"M12 22V12\"/><path d=\"m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7\"/><path d=\"m7.5 4.27 9 5.15\"/>",
+  "panels-top-left": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M3 9h18\"/><path d=\"M9 21V9\"/>",
+  "pencil": "<path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/><path d=\"m15 5 4 4\"/>",
+  "plug": "<path d=\"M12 22v-5\"/><path d=\"M9 8V2\"/><path d=\"M15 8V2\"/><path d=\"M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>",
+  "search": "<circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/>",
+  "send": "<path d=\"M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z\"/><path d=\"m21.854 2.147-10.94 10.939\"/>",
+  "sparkles": "<path d=\"M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z\"/><path d=\"M20 3v4\"/><path d=\"M22 5h-4\"/><path d=\"M4 17v2\"/><path d=\"M5 18H3\"/>",
+  "terminal": "<polyline points=\"4 17 10 11 4 5\"/><line x1=\"12\" x2=\"20\" y1=\"19\" y2=\"19\"/>",
+  "trash-2": "<path d=\"M3 6h18\"/><path d=\"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6\"/><path d=\"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2\"/><line x1=\"10\" x2=\"10\" y1=\"11\" y2=\"17\"/><line x1=\"14\" x2=\"14\" y1=\"11\" y2=\"17\"/>",
+  "triangle-alert": "<path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/>",
+  "user": "<path d=\"M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2\"/><circle cx=\"12\" cy=\"7\" r=\"4\"/>",
+  "workflow": "<rect width=\"8\" height=\"8\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M7 11v4a2 2 0 0 0 2 2h4\"/><rect width=\"8\" height=\"8\" x=\"13\" y=\"13\" rx=\"2\"/>",
+  "wrench": "<path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\"/>",
+  "asana": "M18.78 12.653c-2.882 0-5.22 2.336-5.22 5.22s2.338 5.22 5.22 5.22 5.22-2.34 5.22-5.22-2.336-5.22-5.22-5.22zm-13.56 0c-2.88 0-5.22 2.337-5.22 5.22s2.338 5.22 5.22 5.22 5.22-2.338 5.22-5.22-2.336-5.22-5.22-5.22zm12-6.525c0 2.883-2.337 5.22-5.22 5.22-2.882 0-5.22-2.337-5.22-5.22 0-2.88 2.338-5.22 5.22-5.22 2.883 0 5.22 2.34 5.22 5.22z",
+  "docker": "M13.983 11.078h2.119a.186.186 0 00.186-.185V9.006a.186.186 0 00-.186-.186h-2.119a.185.185 0 00-.185.185v1.888c0 .102.083.185.185.185m-2.954-5.43h2.118a.186.186 0 00.186-.186V3.574a.186.186 0 00-.186-.185h-2.118a.185.185 0 00-.185.185v1.888c0 .102.082.185.185.185m0 2.716h2.118a.187.187 0 00.186-.186V6.29a.186.186 0 00-.186-.185h-2.118a.185.185 0 00-.185.185v1.887c0 .102.082.185.185.186m-2.93 0h2.12a.186.186 0 00.184-.186V6.29a.185.185 0 00-.185-.185H8.1a.185.185 0 00-.185.185v1.887c0 .102.083.185.185.186m-2.964 0h2.119a.186.186 0 00.185-.186V6.29a.185.185 0 00-.185-.185H5.136a.186.186 0 00-.186.185v1.887c0 .102.084.185.186.186m5.893 2.715h2.118a.186.186 0 00.186-.185V9.006a.186.186 0 00-.186-.186h-2.118a.185.185 0 00-.185.185v1.888c0 .102.082.185.185.185m-2.93 0h2.12a.185.185 0 00.184-.185V9.006a.185.185 0 00-.184-.186h-2.12a.185.185 0 00-.184.185v1.888c0 .102.083.185.185.185m-2.964 0h2.119a.185.185 0 00.185-.185V9.006a.185.185 0 00-.184-.186h-2.12a.186.186 0 00-.186.186v1.887c0 .102.084.185.186.185m-2.92 0h2.12a.185.185 0 00.184-.185V9.006a.185.185 0 00-.184-.186h-2.12a.185.185 0 00-.184.185v1.888c0 .102.082.185.185.185M23.763 9.89c-.065-.051-.672-.51-1.954-.51-.338.001-.676.03-1.01.087-.248-1.7-1.653-2.53-1.716-2.566l-.344-.199-.226.327c-.284.438-.49.922-.612 1.43-.23.97-.09 1.882.403 2.661-.595.332-1.55.413-1.744.42H.751a.751.751 0 00-.75.748 11.376 11.376 0 00.692 4.062c.545 1.428 1.355 2.48 2.41 3.124 1.18.723 3.1 1.137 5.275 1.137.983.003 1.963-.086 2.93-.266a12.248 12.248 0 003.823-1.389c.98-.567 1.86-1.288 2.61-2.136 1.252-1.418 1.998-2.997 2.553-4.4h.221c1.372 0 2.215-.549 2.68-1.009.309-.293.55-.65.707-1.046l.098-.288Z",
+  "elevenlabs": "M4.6035 0v24h4.9317V0zm9.8613 0v24h4.9317V0z",
+  "git": "M23.546 10.93L13.067.452c-.604-.603-1.582-.603-2.188 0L8.708 2.627l2.76 2.76c.645-.215 1.379-.07 1.889.441.516.515.658 1.258.438 1.9l2.658 2.66c.645-.223 1.387-.078 1.9.435.721.72.721 1.884 0 2.604-.719.719-1.881.719-2.6 0-.539-.541-.674-1.337-.404-1.996L12.86 8.955v6.525c.176.086.342.203.488.348.713.721.713 1.883 0 2.6-.719.721-1.889.721-2.609 0-.719-.719-.719-1.879 0-2.598.182-.18.387-.316.605-.406V8.835c-.217-.091-.424-.222-.6-.401-.545-.545-.676-1.342-.396-2.009L7.636 3.7.45 10.881c-.6.605-.6 1.584 0 2.189l10.48 10.477c.604.604 1.582.604 2.186 0l10.43-10.43c.605-.603.605-1.582 0-2.187",
+  "github": "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12",
+  "googledrive": "M12.01 1.485c-2.082 0-3.754.02-3.743.047.01.02 1.708 3.001 3.774 6.62l3.76 6.574h3.76c2.081 0 3.753-.02 3.742-.047-.005-.02-1.708-3.001-3.775-6.62l-3.76-6.574zm-4.76 1.73a789.828 789.861 0 0 0-3.63 6.319L0 15.868l1.89 3.298 1.885 3.297 3.62-6.335 3.618-6.33-1.88-3.287C8.1 4.704 7.255 3.22 7.25 3.214zm2.259 12.653-.203.348c-.114.198-.96 1.672-1.88 3.287a423.93 423.948 0 0 1-1.698 2.97c-.01.026 3.24.042 7.222.042h7.244l1.796-3.157c.992-1.734 1.85-3.23 1.906-3.323l.104-.167h-7.249z",
+  "googlesheets": "M11.318 12.545H7.91v-1.909h3.41v1.91zM14.728 0v6h6l-6-6zm1.363 10.636h-3.41v1.91h3.41v-1.91zm0 3.273h-3.41v1.91h3.41v-1.91zM20.727 6.5v15.864c0 .904-.732 1.636-1.636 1.636H4.909a1.636 1.636 0 0 1-1.636-1.636V1.636C3.273.732 4.005 0 4.909 0h9.318v6.5h6.5zm-3.273 2.773H6.545v7.909h10.91v-7.91zm-6.136 4.636H7.91v1.91h3.41v-1.91z",
+  "mongodb": "M17.193 9.555c-1.264-5.58-4.252-7.414-4.573-8.115-.28-.394-.53-.954-.735-1.44-.036.495-.055.685-.523 1.184-.723.566-4.438 3.682-4.74 10.02-.282 5.912 4.27 9.435 4.888 9.884l.07.05A73.49 73.49 0 0111.91 24h.481c.114-1.032.284-2.056.51-3.07.417-.296.604-.463.85-.693a11.342 11.342 0 003.639-8.464c.01-.814-.103-1.662-.197-2.218zm-5.336 8.195s0-8.291.275-8.29c.213 0 .49 10.695.49 10.695-.381-.045-.765-1.76-.765-2.405z",
+  "nodedotjs": "M11.998,24c-0.321,0-0.641-0.084-0.922-0.247l-2.936-1.737c-0.438-0.245-0.224-0.332-0.08-0.383 c0.585-0.203,0.703-0.25,1.328-0.604c0.065-0.037,0.151-0.023,0.218,0.017l2.256,1.339c0.082,0.045,0.197,0.045,0.272,0l8.795-5.076 c0.082-0.047,0.134-0.141,0.134-0.238V6.921c0-0.099-0.053-0.192-0.137-0.242l-8.791-5.072c-0.081-0.047-0.189-0.047-0.271,0 L3.075,6.68C2.99,6.729,2.936,6.825,2.936,6.921v10.15c0,0.097,0.054,0.189,0.139,0.235l2.409,1.392 c1.307,0.654,2.108-0.116,2.108-0.89V7.787c0-0.142,0.114-0.253,0.256-0.253h1.115c0.139,0,0.255,0.112,0.255,0.253v10.021 c0,1.745-0.95,2.745-2.604,2.745c-0.508,0-0.909,0-2.026-0.551L2.28,18.675c-0.57-0.329-0.922-0.945-0.922-1.604V6.921 c0-0.659,0.353-1.275,0.922-1.603l8.795-5.082c0.557-0.315,1.296-0.315,1.848,0l8.794,5.082c0.57,0.329,0.924,0.944,0.924,1.603 v10.15c0,0.659-0.354,1.273-0.924,1.604l-8.794,5.078C12.643,23.916,12.324,24,11.998,24z M19.099,13.993 c0-1.9-1.284-2.406-3.987-2.763c-2.731-0.361-3.009-0.548-3.009-1.187c0-0.528,0.235-1.233,2.258-1.233 c1.807,0,2.473,0.389,2.747,1.607c0.024,0.115,0.129,0.199,0.247,0.199h1.141c0.071,0,0.138-0.031,0.186-0.081 c0.048-0.054,0.074-0.123,0.067-0.196c-0.177-2.098-1.571-3.076-4.388-3.076c-2.508,0-4.004,1.058-4.004,2.833 c0,1.925,1.488,2.457,3.895,2.695c2.88,0.282,3.103,0.703,3.103,1.269c0,0.983-0.789,1.402-2.642,1.402 c-2.327,0-2.839-0.584-3.011-1.742c-0.02-0.124-0.126-0.215-0.253-0.215h-1.137c-0.141,0-0.254,0.112-0.254,0.253 c0,1.482,0.806,3.248,4.655,3.248C17.501,17.007,19.099,15.91,19.099,13.993z",
+  "python": "M14.25.18l.9.2.73.26.59.3.45.32.34.34.25.34.16.33.1.3.04.26.02.2-.01.13V8.5l-.05.63-.13.55-.21.46-.26.38-.3.31-.33.25-.35.19-.35.14-.33.1-.3.07-.26.04-.21.02H8.77l-.69.05-.59.14-.5.22-.41.27-.33.32-.27.35-.2.36-.15.37-.1.35-.07.32-.04.27-.02.21v3.06H3.17l-.21-.03-.28-.07-.32-.12-.35-.18-.36-.26-.36-.36-.35-.46-.32-.59-.28-.73-.21-.88-.14-1.05-.05-1.23.06-1.22.16-1.04.24-.87.32-.71.36-.57.4-.44.42-.33.42-.24.4-.16.36-.1.32-.05.24-.01h.16l.06.01h8.16v-.83H6.18l-.01-2.75-.02-.37.05-.34.11-.31.17-.28.25-.26.31-.23.38-.2.44-.18.51-.15.58-.12.64-.1.71-.06.77-.04.84-.02 1.27.05zm-6.3 1.98l-.23.33-.08.41.08.41.23.34.33.22.41.09.41-.09.33-.22.23-.34.08-.41-.08-.41-.23-.33-.33-.22-.41-.09-.41.09zm13.09 3.95l.28.06.32.12.35.18.36.27.36.35.35.47.32.59.28.73.21.88.14 1.04.05 1.23-.06 1.23-.16 1.04-.24.86-.32.71-.36.57-.4.45-.42.33-.42.24-.4.16-.36.09-.32.05-.24.02-.16-.01h-8.22v.82h5.84l.01 2.76.02.36-.05.34-.11.31-.17.29-.25.25-.31.24-.38.2-.44.17-.51.15-.58.13-.64.09-.71.07-.77.04-.84.01-1.27-.04-1.07-.14-.9-.2-.73-.25-.59-.3-.45-.33-.34-.34-.25-.34-.16-.33-.1-.3-.04-.25-.02-.2.01-.13v-5.34l.05-.64.13-.54.21-.46.26-.38.3-.32.33-.24.35-.2.35-.14.33-.1.3-.06.26-.04.21-.02.13-.01h5.84l.69-.05.59-.14.5-.21.41-.28.33-.32.27-.35.2-.36.15-.36.1-.35.07-.32.04-.28.02-.21V6.07h2.09l.14.01zm-6.47 14.25l-.23.33-.08.41.08.41.23.33.33.23.41.08.41-.08.33-.23.23-.33.08-.41-.08-.41-.23-.33-.33-.23-.41-.08-.41.08z",
+  "rust": "M23.8346 11.7033l-1.0073-.6236a13.7268 13.7268 0 00-.0283-.2936l.8656-.8069a.3483.3483 0 00-.1154-.578l-1.1066-.414a8.4958 8.4958 0 00-.087-.2856l.6904-.9587a.3462.3462 0 00-.2257-.5446l-1.1663-.1894a9.3574 9.3574 0 00-.1407-.2622l.49-1.0761a.3437.3437 0 00-.0274-.3361.3486.3486 0 00-.3006-.154l-1.1845.0416a6.7444 6.7444 0 00-.1873-.2268l.2723-1.153a.3472.3472 0 00-.417-.4172l-1.1532.2724a14.0183 14.0183 0 00-.2278-.1873l.0415-1.1845a.3442.3442 0 00-.49-.328l-1.076.491c-.0872-.0476-.1742-.0952-.2623-.1407l-.1903-1.1673A.3483.3483 0 0016.256.955l-.9597.6905a8.4867 8.4867 0 00-.2855-.086l-.414-1.1066a.3483.3483 0 00-.5781-.1154l-.8069.8666a9.2936 9.2936 0 00-.2936-.0284L12.2946.1683a.3462.3462 0 00-.5892 0l-.6236 1.0073a13.7383 13.7383 0 00-.2936.0284L9.9803.3374a.3462.3462 0 00-.578.1154l-.4141 1.1065c-.0962.0274-.1903.0567-.2855.086L7.744.955a.3483.3483 0 00-.5447.2258L7.009 2.348a9.3574 9.3574 0 00-.2622.1407l-1.0762-.491a.3462.3462 0 00-.49.328l.0416 1.1845a7.9826 7.9826 0 00-.2278.1873L3.8413 3.425a.3472.3472 0 00-.4171.4171l.2713 1.1531c-.0628.075-.1255.1509-.1863.2268l-1.1845-.0415a.3462.3462 0 00-.328.49l.491 1.0761a9.167 9.167 0 00-.1407.2622l-1.1662.1894a.3483.3483 0 00-.2258.5446l.6904.9587a13.303 13.303 0 00-.087.2855l-1.1065.414a.3483.3483 0 00-.1155.5781l.8656.807a9.2936 9.2936 0 00-.0283.2935l-1.0073.6236a.3442.3442 0 000 .5892l1.0073.6236c.008.0982.0182.1964.0283.2936l-.8656.8079a.3462.3462 0 00.1155.578l1.1065.4141c.0273.0962.0567.1914.087.2855l-.6904.9587a.3452.3452 0 00.2268.5447l1.1662.1893c.0456.088.0922.1751.1408.2622l-.491 1.0762a.3462.3462 0 00.328.49l1.1834-.0415c.0618.0769.1235.1528.1873.2277l-.2713 1.1541a.3462.3462 0 00.4171.4161l1.153-.2713c.075.0638.151.1255.2279.1863l-.0415 1.1845a.3442.3442 0 00.49.327l1.0761-.49c.087.0486.1741.0951.2622.1407l.1903 1.1662a.3483.3483 0 00.5447.2268l.9587-.6904a9.299 9.299 0 00.2855.087l.414 1.1066a.3452.3452 0 00.5781.1154l.8079-.8656c.0972.0111.1954.0203.2936.0294l.6236 1.0073a.3472.3472 0 00.5892 0l.6236-1.0073c.0982-.0091.1964-.0183.2936-.0294l.8069.8656a.3483.3483 0 00.578-.1154l.4141-1.1066a8.4626 8.4626 0 00.2855-.087l.9587.6904a.3452.3452 0 00.5447-.2268l.1903-1.1662c.088-.0456.1751-.0931.2622-.1407l1.0762.49a.3472.3472 0 00.49-.327l-.0415-1.1845a6.7267 6.7267 0 00.2267-.1863l1.1531.2713a.3472.3472 0 00.4171-.416l-.2713-1.1542c.0628-.0749.1255-.1508.1863-.2278l1.1845.0415a.3442.3442 0 00.328-.49l-.49-1.076c.0475-.0872.0951-.1742.1407-.2623l1.1662-.1893a.3483.3483 0 00.2258-.5447l-.6904-.9587.087-.2855 1.1066-.414a.3462.3462 0 00.1154-.5781l-.8656-.8079c.0101-.0972.0202-.1954.0283-.2936l1.0073-.6236a.3442.3442 0 000-.5892zm-6.7413 8.3551a.7138.7138 0 01.2986-1.396.714.714 0 11-.2997 1.396zm-.3422-2.3142a.649.649 0 00-.7715.5l-.3573 1.6685c-1.1035.501-2.3285.7795-3.6193.7795a8.7368 8.7368 0 01-3.6951-.814l-.3574-1.6684a.648.648 0 00-.7714-.499l-1.473.3158a8.7216 8.7216 0 01-.7613-.898h7.1676c.081 0 .1356-.0141.1356-.088v-2.536c0-.074-.0536-.0881-.1356-.0881h-2.0966v-1.6077h2.2677c.2065 0 1.1065.0587 1.394 1.2088.0901.3533.2875 1.5044.4232 1.8729.1346.413.6833 1.2381 1.2685 1.2381h3.5716a.7492.7492 0 00.1296-.0131 8.7874 8.7874 0 01-.8119.9526zM6.8369 20.024a.714.714 0 11-.2997-1.396.714.714 0 01.2997 1.396zM4.1177 8.9972a.7137.7137 0 11-1.304.5791.7137.7137 0 011.304-.579zm-.8352 1.9813l1.5347-.6824a.65.65 0 00.33-.8585l-.3158-.7147h1.2432v5.6025H3.5669a8.7753 8.7753 0 01-.2834-3.348zm6.7343-.5437V8.7836h2.9601c.153 0 1.0792.1772 1.0792.8697 0 .575-.7107.7815-1.2948.7815zm10.7574 1.4862c0 .2187-.008.4363-.0243.651h-.9c-.09 0-.1265.0586-.1265.1477v.413c0 .973-.5487 1.1846-1.0296 1.2382-.4576.0517-.9648-.1913-1.0275-.4717-.2704-1.5186-.7198-1.8436-1.4305-2.4034.8817-.5599 1.799-1.386 1.799-2.4915 0-1.1936-.819-1.9458-1.3769-2.3153-.7825-.5163-1.6491-.6195-1.883-.6195H5.4682a8.7651 8.7651 0 014.907-2.7699l1.0974 1.151a.648.648 0 00.9182.0213l1.227-1.1743a8.7753 8.7753 0 016.0044 4.2762l-.8403 1.8982a.652.652 0 00.33.8585l1.6178.7188c.0283.2875.0425.577.0425.8717zm-9.3006-9.5993a.7128.7128 0 11.984 1.0316.7137.7137 0 01-.984-1.0316zm8.3389 6.71a.7107.7107 0 01.9395-.3625.7137.7137 0 11-.9405.3635z",
+  "claude": "M21 10.5h3v3h-3v3h-1.5v3H18v-3h-1.5v3H15v-3H9v3H7.5v-3H6v3H4.5v-3H3v-3H0v-3h3v-6h18Zm-15 0h1.5v-3H6Zm10.5 0H18v-3h-1.5z",
+};
+// action (sent by the server) -> icon, and a label for the tooltip
+const ACTIONS = {
+  "read": ["file-text", "reading"], "search": ["search", "searching"], "edit": ["pencil", "editing"], "write": ["file-plus", "writing a file"],
+  "terminal": ["terminal", "running a command"], "git": ["git", "git"], "git-commit": ["github", "committing"], "git-push": ["github", "pushing"],
+  "git-merge": ["git", "merging"], "github": ["github", "GitHub"], "pull-request": ["git-pull-request", "pull request"], "ci": ["circle-play", "CI"],
+  "test": ["flask-conical", "testing"], "build": ["hammer", "building"], "package": ["package", "installing"], "docker": ["docker", "docker"],
+  "cloud": ["cloud", "cloud"], "database": ["database", "database"], "download": ["cloud-download", "fetching"], "web": ["globe", "searching the web"],
+  "python": ["python", "python"], "node": ["nodedotjs", "node"], "rust": ["rust", "rust"], "files": ["folder-plus", "moving files"],
+  "delete": ["trash-2", "deleting"], "wait": ["hourglass", "waiting"], "stop": ["octagon-x", "stopping"],
+  "agent": ["bot", "delegating"], "workflow": ["workflow", "workflow"], "message": ["send", "messaging"], "tools": ["wrench", "loading tools"],
+  "skill": ["sparkles", "skill"], "todo": ["list-todo", "planning"], "plan": ["map", "planning"], "question": ["circle-help", "asking"],
+  "artifact": ["panels-top-left", "artifact"], "browser": ["app-window", "browser"], "click": ["mouse-pointer-click", "browser"],
+  "asana": ["asana", "Asana"], "sheets": ["googlesheets", "Google Sheets"], "drive": ["googledrive", "Google Drive"],
+  "elevenlabs": ["elevenlabs", "ElevenLabs"], "mongodb": ["mongodb", "MongoDB"], "plug": ["plug", "MCP"], "tool": ["wrench", "tool"],
+  "text": ["message-square", "replying"], "prompt": ["user", "new prompt"], "err": ["triangle-alert", "error"], "start": ["claude", "starting"],
+};
+const CAT_ACT = { explore: "search", edit: "edit", bash: "terminal", spawn: "agent", other: "tool" }; // older servers send no act
+function evAction(ev) {
+  if (ev.k === "tool") return ACTIONS[ev.act] ? ev.act : CAT_ACT[category(ev.tool)];
+  return ev.k; // text | prompt | err
+}
+function iconMarkup(name, color, size) {
+  const b = ICON_SVG[name] || ICON_SVG.wrench, stroked = b[0] === "<";
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="${size}" height="${size}" ` +
+    (stroked ? `fill="none" stroke="${color}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">${b}`
+             : `fill="${color}"><path d="${b}"/>`) + `</svg>`;
+}
+// white rasters, loaded once; tinted copies cached per icon and hue
+const ICON_PX = 64, iconBase = new Map(), iconTint = new Map();
+for (const name of Object.keys(ICON_SVG)) {
+  const img = new Image();
+  img.onload = () => {
+    const cv_ = document.createElement("canvas"); cv_.width = cv_.height = ICON_PX;
+    const g = cv_.getContext("2d"), pad = ICON_PX * 0.06;
+    g.drawImage(img, pad, pad, ICON_PX - pad * 2, ICON_PX - pad * 2);
+    iconBase.set(name, cv_);
+  };
+  img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(iconMarkup(name, "#fff", ICON_PX));
+}
+// one colored copy of an icon, cached per icon and color
+function tintedIcon(name, color) {
+  const base_ = iconBase.get(name);
+  if (!base_) return null;
+  const key = name + "|" + color;
+  let t = iconTint.get(key);
+  if (!t) {
+    t = document.createElement("canvas"); t.width = t.height = ICON_PX;
+    const g = t.getContext("2d");
+    g.drawImage(base_, 0, 0); g.globalCompositeOperation = "source-in";
+    g.fillStyle = color; g.fillRect(0, 0, ICON_PX, ICON_PX);
+    iconTint.set(key, t);
+  }
+  return t;
+}
+const hueKey = (hue, err) => (err ? 6 : Math.round((((hue % 360) + 360) % 360) / 10) * 10);
+// neon icon: a white-hot core over two blurred colored glows
+const NEON_PAD = 18, neonCache = new Map();
+function neonIcon(name, hue, err) {
+  const h = hueKey(hue, err), key = name + "|" + h;
+  let n = neonCache.get(key);
+  if (n) return n;
+  const glow_ = tintedIcon(name, hsl(h, 100, 60)), core = tintedIcon(name, hsl(h, 100, 93));
+  if (!glow_ || !core) return null;
+  n = document.createElement("canvas"); n.width = n.height = ICON_PX + NEON_PAD * 2;
+  const g = n.getContext("2d");
+  g.globalCompositeOperation = "lighter";
+  g.filter = "blur(7px)"; g.drawImage(glow_, NEON_PAD, NEON_PAD);
+  g.filter = "blur(2.5px)"; g.drawImage(glow_, NEON_PAD, NEON_PAD); g.drawImage(glow_, NEON_PAD, NEON_PAD);
+  g.filter = "none"; g.drawImage(core, NEON_PAD, NEON_PAD);
+  neonCache.set(key, n);
+  return n;
+}
+// neon sphere: dark glass with a soft glowing edge and a halo (one sprite per hue),
+// plus a specular highlight drawn over the icon
+const SPH_PX = 200, SPH_R = SPH_PX * 0.3, sphereCache = new Map();
+function sphereSprite(hue, err) {
+  const h = hueKey(hue, err);
+  let s = sphereCache.get(h);
+  if (s) return s;
+  s = document.createElement("canvas"); s.width = s.height = SPH_PX;
+  const g = s.getContext("2d"), c = SPH_PX / 2, r = SPH_R;
+  let gr = g.createRadialGradient(c, c, r * 0.7, c, c, c);
+  gr.addColorStop(0, hsl(h, 100, 60, 0.3)); gr.addColorStop(0.4, hsl(h, 100, 55, 0.1)); gr.addColorStop(1, hsl(h, 100, 50, 0));
+  g.fillStyle = gr; g.fillRect(0, 0, SPH_PX, SPH_PX);
+  gr = g.createRadialGradient(c - r * 0.25, c - r * 0.3, r * 0.05, c, c, r);
+  gr.addColorStop(0, hsl(h, 90, 62, 0.2)); gr.addColorStop(0.7, hsl(h, 95, 48, 0.13));
+  gr.addColorStop(0.92, hsl(h, 100, 62, 0.24)); gr.addColorStop(1, hsl(h, 100, 70, 0.34));
+  g.fillStyle = gr; g.beginPath(); g.arc(c, c, r, 0, TAU); g.fill();
+  sphereCache.set(h, s);
+  return s;
+}
+const SHINE = document.createElement("canvas"); SHINE.width = SHINE.height = SPH_PX;
+{
+  const g = SHINE.getContext("2d"), c = SPH_PX / 2, r = SPH_R, x = c - r * 0.36, y = c - r * 0.42;
+  const gr = g.createRadialGradient(x, y, 0, x, y, r * 0.5);
+  gr.addColorStop(0, "rgba(255,255,255,0.3)"); gr.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = gr; g.beginPath(); g.arc(c, c, r, 0, TAU); g.fill();
+}
+
+// The icon is painted on the sphere's surface: every pixel of the disk is a point on the
+// sphere, rotated back by the sphere's sway and looked up in the icon through an azimuthal
+// projection, which bulges the middle like a fisheye. Only the front half shows the icon.
+const MAP_PX = 120, mapCv = document.createElement("canvas"); mapCv.width = mapCv.height = MAP_PX;
+const mapCx = mapCv.getContext("2d"), mapImg = mapCx.createImageData(MAP_PX, MAP_PX);
+const mapPix = [], mapU = [], mapV = [], mapZ = [];
+for (let j = 0; j < MAP_PX; j++) for (let i = 0; i < MAP_PX; i++) {
+  const u = (i + 0.5) / (MAP_PX / 2) - 1, v = (j + 0.5) / (MAP_PX / 2) - 1, r2 = u * u + v * v;
+  if (r2 >= 1) continue;
+  mapPix.push((j * MAP_PX + i) * 4); mapU.push(u); mapV.push(v); mapZ.push(Math.sqrt(1 - r2));
+}
+const MAP_K = 78; // icon pixels per unit of the projection (the icon spans about 60% of the radius)
+const neonData = new Map();
+function neonPixels(name, hue, err) {
+  const key = name + "|" + hueKey(hue, err);
+  let d = neonData.get(key);
+  if (d) return d;
+  const n = neonIcon(name, hue, err);
+  if (!n) return null;
+  d = { px: n.getContext("2d").getImageData(0, 0, n.width, n.height).data, n: n.width };
+  neonData.set(key, d);
+  return d;
+}
+function mapIcon(src, yaw, pitch) {
+  const out = mapImg.data, sp = src.px, N = src.n, half = N / 2;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), spi = Math.sin(pitch);
+  out.fill(0);
+  for (let k = 0; k < mapPix.length; k++) {
+    const u = mapU[k], v = mapV[k], z = mapZ[k];
+    const x1 = u * cy - z * sy, z1 = u * sy + z * cy;
+    const y2 = v * cp - z1 * spi, z2 = v * spi + z1 * cp;
+    if (z2 <= 0) continue;
+    const rho = Math.sqrt(x1 * x1 + y2 * y2);
+    const sc = rho > 1e-6 ? Math.atan2(rho, z2) / (Math.PI / 2) / rho : 2 / Math.PI;
+    const sx = Math.round(half + x1 * sc * MAP_K), syy = Math.round(half + y2 * sc * MAP_K);
+    if (sx < 0 || syy < 0 || sx >= N || syy >= N) continue;
+    const si = (syy * N + sx) * 4, a = sp[si + 3];
+    if (!a) continue;
+    const o = mapPix[k], light = 0.45 + 0.55 * z; // darker towards the edge of the sphere
+    out[o] = sp[si]; out[o + 1] = sp[si + 1]; out[o + 2] = sp[si + 2]; out[o + 3] = a * light;
+  }
+  mapCx.putImageData(mapImg, 0, 0);
+  return mapCv;
+}
+
+// the sphere appears with each live event (with its wave): it fades in sliding up a little,
+// stays while events keep arriving, then slides up and fades out
+const FLASH_IN = 520, FLASH_HOLD = 2300, FLASH_OUT = 1200, POP_MS = 420;
+const easeOut = (x) => 1 - Math.pow(1 - x, 3);
+const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+function flashState(c, now) {
+  if (!c.flashLast) return null;
+  const pi = easeOut(clamp((now - c.flashIn) / FLASH_IN, 0, 1));
+  const po = easeInOut(clamp((now - c.flashLast - FLASH_HOLD) / FLASH_OUT, 0, 1));
+  return { a: pi * (1 - po), dy: 12 * (1 - pi) - 30 * po, pi };
+}
+function flashLevel(c, now) { const s = flashState(c, now); return s ? s.a : 0; }
+function setAction(c, act, desc) {
+  if (desc) c.desc = desc;
+  if (replaying) { c.act = act; c.prevAct = null; c.actAt = 0; return; }
+  const now = now0(), shown = flashLevel(c, now) > 0.05;
+  if (!shown) { c.flashIn = now; c.prevAct = null; c.actAt = 0; }
+  else if (act !== c.act) { c.prevAct = c.act; c.actAt = now; } // a new icon while it is up: crossfade
+  else c.bumpAt = now; // the same action again: a small pop
+  c.act = act; c.flashLast = now;
+}
+const badgeR = (c) => (c.agent === null ? 28 : 21);
+// how far the colony reaches from its nucleus, and its top edge (recomputed when it grows or dies back)
+function colonyBounds(c) {
+  if (c.boundsN === c.segs.length) return c.bounds;
+  let ext = 0, top = c.cy;
+  for (let j = 0; j < c.segs.length; j += 5) {
+    const x = c.segs[j + 2], y = c.segs[j + 3];
+    ext = Math.max(ext, Math.hypot(x - c.cx, y - c.cy)); top = Math.min(top, y, c.segs[j + 1]);
+  }
+  c.boundsN = c.segs.length; c.bounds = { ext, top };
+  return c.bounds;
+}
+// where the sphere sits: on the nucleus of a big colony; above a small one, so it does not hide it
+function sphereY(c, r) {
+  if (c.mush) return c.cy - c.capS - r - 4; // just above the cap
+  const b = colonyBounds(c), small = clamp((5 * r - b.ext) / (1.8 * r), 0, 1);
+  const above = Math.max(r + 6, b.top - r - 8);
+  return c.cy + (Math.min(c.cy, above) - c.cy) * small;
+}
+let lastBadges = 0;
+function drawBadges(now) {
+  const t = now / 1000, bdt = Math.min(0.1, (now - lastBadges) / 1000); lastBadges = now;
+  for (const c of cols.values()) {
+    const st = c.act ? flashState(c, now) : null;
+    const f = st ? st.a * c.alpha : 0;
+    if (f <= 0.01) { c.sphShown = false; continue; }
+    const pc = c.actAt ? Math.min(1, (now - c.actAt) / POP_MS) : 1, pb = c.bumpAt ? Math.min(1, (now - c.bumpAt) / POP_MS) : 1;
+    const pop = (0.9 + 0.1 * st.pi) + 0.12 * Math.sin(pc * Math.PI) * (1 - pc) + 0.07 * Math.sin(pb * Math.PI) * (1 - pb);
+    const r = badgeR(c) * pop;
+    // the anchor follows the colony gently while it grows, and starts where it should when it appears
+    const ty = sphereY(c, badgeR(c));
+    c.sphY = c.sphShown && c.sphY != null ? c.sphY + (ty - c.sphY) * Math.min(1, bdt * 3) : ty;
+    c.sphShown = true;
+    const err = c.act === "err", x = c.cx, y = c.sphY + st.dy;
+    // sway: it turns a little on two axes, and spins into place as it appears
+    const yaw = 0.42 * Math.sin(t * 0.9 + c.oid * 1.7) + 0.9 * (1 - st.pi), pitch = 0.2 * Math.sin(t * 0.7 + c.oid);
+    // dark glass behind, so the icon reads over the hyphae
+    ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = f * 0.72;
+    ctx.fillStyle = "#04060b"; ctx.beginPath(); ctx.arc(x, y, r * 0.98, 0, TAU); ctx.fill();
+    ctx.globalCompositeOperation = "lighter";
+    const ss = (SPH_PX / SPH_R) * r;
+    ctx.globalAlpha = f * (0.92 + 0.08 * Math.sin(now / 160)); // neon flicker
+    ctx.drawImage(sphereSprite(c.hue, err), x - ss / 2, y - ss / 2, ss, ss);
+    const prev = c.prevAct && pc < 1 ? neonPixels(ACTIONS[c.prevAct][0], c.hue, c.prevAct === "err") : null;
+    if (prev) { ctx.globalAlpha = f * (1 - pc); ctx.drawImage(mapIcon(prev, yaw, pitch), x - r, y - r, r * 2, r * 2); }
+    const cur = neonPixels(ACTIONS[c.act][0], c.hue, err);
+    if (cur) { ctx.globalAlpha = f * (prev ? pc : 1); ctx.drawImage(mapIcon(cur, yaw, pitch), x - r, y - r, r * 2, r * 2); }
+    ctx.globalAlpha = f; ctx.drawImage(SHINE, x - ss / 2, y - ss / 2, ss, ss);
   }
   ctx.globalCompositeOperation = "lighter";
 }
 
-// a live event: sap, a wave, spores and a caption, depending on what the agent did
+// a live event: sap, a wave and spores, depending on what the agent did
 function liven(c, ev) {
   const t = now0(), g = c.lastGrow;
   if (ev.k === "prompt") {
@@ -545,43 +1057,48 @@ function liven(c, ev) {
   for (let k = 0; k < n; k++) emitSap(c, cat === "explore", cat, cat === "bash" ? 1.5 : 1);
   emitWave(g.x, g.y, cat === "spawn" ? 260 : 150, 1500, 0.6);
   if (cat === "edit") for (let k = 0; k < 8; k++) emitSpore(g.x, g.y, c.hue + 25, 1);
-  caption(c, ev.d || ev.tool);
 }
 
 // heartbeat and steady flow, so the network moves even when no events arrive
 function ambient(now, dt) {
   for (const c of cols.values()) {
     if (c.dead || c.removed) continue;
-    const act = c.active;
+    const act = c.active, I = c.I;
+    // the more intense, the faster the heartbeat and the more sap runs through the hyphae
     if (now >= c.nextBeat) {
-      emitWave(c.cx, c.cy, act ? 340 : 220, act ? 2800 : 3600, act ? 0.75 : 0.45);
-      c.beat = now; c.nextBeat = now + (act ? 3000 : 7000) + Math.random() * 2500;
+      emitWave(c.cx, c.cy, (act ? 340 + 220 * I : 220) * (c.mush ? 0.45 : 1), act ? 2800 : 3600, act ? 0.75 + 0.3 * I : 0.45);
+      c.beat = now; c.nextBeat = now + (act ? 3000 - 1900 * I : 7000) + Math.random() * (2500 - 1500 * I);
     }
-    c.sapAcc += dt * (act ? 4 : 1);
-    while (c.sapAcc >= 1) { c.sapAcc--; emitSap(c, Math.random() < 0.35, "sap"); }
-    c.sporeAcc += dt * (act ? 3.5 : 0.8);
+    c.sapAcc += dt * (act ? 4 + 16 * I : 1);
+    while (c.sapAcc >= 1) { c.sapAcc--; emitSap(c, Math.random() < 0.35, "sap", 1 + 1.3 * I); }
+    if (c.cpuI > 0.1) { c.emberAcc += dt * c.cpuI * 12; while (c.emberAcc >= 1) { c.emberAcc--; emitEmber(c); } }
+    c.sporeAcc += dt * (act ? 3.5 + 7 * I : 0.8);
     while (c.sporeAcc >= 1) {
       c.sporeAcc--;
-      const tp = c.tips.length ? c.tips[Math.floor(Math.random() * c.tips.length)] : c.lastGrow;
+      const tp = c.mush ? { x: c.cx + (Math.random() - 0.5) * c.capS * 1.6, y: c.cy - c.capS * 0.2 }
+        : c.tips.length ? c.tips[Math.floor(Math.random() * c.tips.length)] : c.lastGrow;
       emitSpore(tp.x, tp.y, c.hue);
     }
   }
 }
 
 // parent → child links: a faint curve with packets travelling from the delegator to the delegate
+// parent session → child session (delegate_task): a faint curve with packets travelling to the delegate
 function drawLinks(now) {
   for (const c of cols.values()) {
     const p = c.parent;
-    if (!p || p.removed || p.dead || c.removed || c.dead) continue;
+    if (!p || c.mush || p.removed || c.removed) continue;
+    const la = Math.min(p.alpha, c.alpha);
+    if (la <= 0.01) continue;
     const dx = c.cx - p.cx, dy = c.cy - p.cy, len = Math.hypot(dx, dy) || 1;
     const mx = (p.cx + c.cx) / 2 - dy / len * len * 0.18, my = (p.cy + c.cy) / 2 + dx / len * len * 0.18;
-    ctx.globalAlpha = 0.1; ctx.strokeStyle = hsl(c.hue, 70, 65, 1); ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.1 * la; ctx.strokeStyle = hsl(c.hue, 70, 65, 1); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(p.cx, p.cy); ctx.quadraticCurveTo(mx, my, c.cx, c.cy); ctx.stroke();
     const period = c.active ? 2400 : 6000, spr = sprite(c.hue);
     for (let k = 0; k < 2; k++) {
       const u = ((now + k * period / 2 + c.oid * 777) % period) / period, v = 1 - u;
       const x = v * v * p.cx + 2 * v * u * mx + u * u * c.cx, y = v * v * p.cy + 2 * v * u * my + u * u * c.cy;
-      ctx.globalAlpha = (c.active ? 0.7 : 0.3) * Math.sin(u * Math.PI);
+      ctx.globalAlpha = (c.active ? 0.7 : 0.3) * Math.sin(u * Math.PI) * la;
       ctx.drawImage(spr, x - 5, y - 5, 10, 10);
     }
   }
@@ -599,7 +1116,10 @@ addEventListener("mousemove", (e) => { mouse = { x: e.clientX, y: e.clientY }; l
 document.addEventListener("mouseleave", () => { mouse = null; });
 
 function colonyAt(x, y) {
-  for (const c of cols.values()) if (c.alpha > 0.05 && Math.hypot(c.cx - x, c.cy - y) < 14) return c;
+  for (const c of cols.values()) if (c.alpha > 0.05) {
+    if (Math.hypot(c.cx - x, c.cy - y) < (c.mush ? c.capS + 6 : 14)) return c;
+    if (c.sphShown && flashLevel(c, performance.now()) > 0.3 && Math.hypot(c.cx - x, c.sphY - y) < badgeR(c)) return c;
+  }
   const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
   let best = null, bd = 1e9;
   for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
@@ -670,11 +1190,32 @@ function fillTip(c) {
     `<div class="top"><span class="tag">${esc(proj || (c.agent === null ? "agent" : "subagent"))}</span><span class="status ${state[0]}">${state[1]}</span></div>` +
     `<div class="title">${esc(colonyLabel(c))}</div>` +
     (sub ? `<div class="sub">${esc(sub)}</div>` : "") +
+    (c.act ? `<div class="now">${iconMarkup(ACTIONS[c.act][0], "currentColor", 15)}<span>${esc(c.desc && c.act !== "text" && c.act !== "prompt" && c.act !== "err" ? c.desc : ACTIONS[c.act][1])}</span></div>` : "") +
     `<div class="details">` +
     `<span class="model">${CC_MARK}${esc(prettyModel(model))}</span>` +
     `<span><span class="pips">${pips}</span>${esc(EFFORT[effort] || effort || "—")}</span>` +
     `<span class="muted">${c.dead ? "ran for" : "running"} ${esc(fmtDur(end - start))}</span>` +
-    `</div></div>`;
+    `</div>` + metricsHtml(c, m) + `</div>`;
+}
+function fmtTok(n) {
+  if (!(n >= 0)) return "—";
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + "k";
+  return (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + "M";
+}
+const fmtMB = (mb) => (mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : mb + " MB");
+function metricsHtml(c, m) {
+  const st = m.stats || {}, u = (c.agent === null ? st.main : (st.agents || {})[c.agent]) || null;
+  const cell = (val, label, bar, color) => `<div class="metric"><b>${esc(val)}</b><span>${label}</span>` +
+    (bar != null ? `<div class="bar"${color ? ` style="--c:${color}"` : ""}><i style="width:${Math.round(clamp(bar, 0, 1) * 100)}%"></i></div>` : "") + `</div>`;
+  let h = "";
+  if (c.agent === null && st.cpu != null)
+    h += cell(Math.round(st.cpu) + " %", "cpu", c.cpuI, "hsl(32 95% 62%)") + cell(fmtMB(st.rss), "memory") + cell(String(st.procs), "processes");
+  if (u && u.tok) h += cell(fmtTok(u.tpm) + "/min", "tokens", c.tokI) + cell(fmtTok(u.tok), "used") + cell(fmtTok(u.ctx), "context");
+  const kids = c.kidList;
+  return (h ? `<div class="metrics">${h}</div>` : "") + (kids.length
+    ? `<div class="kids">${kids.slice(0, 12).map((k) => `<i style="color:hsl(${Math.round(k.hue)} 85% 68%);background:currentColor"></i>`).join("")}` +
+      `<span>${kids.length} ${kids.length === 1 ? "subagent" : "subagents"} working</span></div>` : "");
 }
 // Claude Code mark (simple-icons, CC0)
 const CC_MARK = '<svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10.5h3v3h-3v3h-1.5v3H18v-3h-1.5v3H15v-3H9v3H7.5v-3H6v3H4.5v-3H3v-3H0v-3h3v-6h18Zm-15 0h1.5v-3H6Zm10.5 0H18v-3h-1.5z"/></svg>';
@@ -700,13 +1241,14 @@ function updateHover(now) {
 // ---------- network ----------
 function resetAll() {
   cols.clear(); sessions.clear(); byOid.length = 1; grid.fill(0); spawns.length = 0; particles.length = 0;
-  saps.length = 0; spores.length = 0; waves.length = 0; captions.clear();
+  saps.length = 0; spores.length = 0; waves.length = 0; falling.length = 0;
 }
 function connect() {
   const es = new EventSource("/events");
   es.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.type === "snapshot") {
+      const prevVis = new Map([...cols].map(([k, c]) => [k, c.vis]));
       resetAll();
       const items = [];
       for (const { plant, events } of msg.plants) {
@@ -723,22 +1265,26 @@ function connect() {
         for (const c of cols.values()) while (c.energy > 0) { c.energy--; step(c); }
       }
       replaying = false;
+      for (const [k, c] of cols) c.vis = prevVis.get(k) ?? 0;
       rebuild();
     } else if (msg.type === "plant" || msg.type === "meta") {
       const prev = sessions.get(msg.plant.id);
       sessions.set(msg.plant.id, msg.plant);
-      if (!prev) colonyFor(msg.plant.id, null, Date.now());
+      if (!prev) {
+        for (const c of cols.values()) if (c.sid === msg.plant.id) c.gone = false; // back before it finished fading
+        colonyFor(msg.plant.id, null, Date.now());
+      }
       if (prev && prev.alive !== msg.plant.alive) needRebuild = true;
     } else if (msg.type === "event") {
       if (!sessions.has(msg.id)) return;
       apply(msg.id, msg.ev);
+    } else if (msg.type === "stats") {
+      // cpu, memory and tokens, once a second
+      for (const id in msg.s) { const m = sessions.get(id); if (m) m.stats = msg.s[id]; }
     } else if (msg.type === "gone") {
+      // it fades out first; frame() removes it once it is invisible
       sessions.delete(msg.id);
-      for (const c of cols.values()) if (c.sid === msg.id) {
-        c.removed = true; cols.delete(c.key);
-        for (let i = 0; i < grid.length; i++) if (grid[i] === c.oid) grid[i] = 0;
-      }
-      needRebuild = true;
+      for (const c of cols.values()) if (c.sid === msg.id) c.gone = true;
     }
   };
   es.onerror = () => { es.close(); setTimeout(connect, 2000); };
@@ -758,12 +1304,21 @@ function frame(now) {
     for (let k = 0; k < n; k++) step(c);
     c.energy -= n;
   }
-  // colonies that go idle fade out, and come back when they work again
+  // colonies fade in when they appear or work again, and fade out when they go idle or finish
   let fading = false;
-  for (const c of cols.values()) if (Math.abs(c.alpha - c.drawnAlpha) > 0.04) { fading = true; break; }
+  for (const c of cols.values()) {
+    c.fade(dt);
+    if (c.gone && c.vis <= 0) {
+      c.removed = true; cols.delete(c.key); needRebuild = true;
+      for (let i = 0; i < grid.length; i++) if (grid[i] === c.oid) grid[i] = 0;
+      continue;
+    }
+    if (c.alpha !== c.drawnAlpha) fading = true;
+  }
   if ((needRebuild && now - lastRebuild > 1500) || (fading && now - lastRebuild > 120)) rebuild();
 
   if (trailDirty && now - lastGlow > 120) { updateGlow(); lastGlow = now; }
+  measure(dt);
   updateHover(now);
   ambient(now, dt);
 
@@ -776,17 +1331,19 @@ function frame(now) {
   // breathing: the glow rises and falls slowly
   ctx.globalAlpha = 0.8 + 0.18 * Math.sin(t * 0.42); ctx.drawImage(glow, 0, 0, W, H);
   drawWaves(now);
-  drawLinks(now);
+  drawLinks(now, t);
   drawSpores(dt, t);
+  drawLeaves(now, t, dt);
   drawSaps(dt);
   if (hovered) {
-    ctx.globalAlpha = 0.55 + 0.2 * Math.sin(t * 3);
+    const ha = hovered.alpha;
+    ctx.globalAlpha = (0.55 + 0.2 * Math.sin(t * 3)) * ha;
     ctx.drawImage(hl, 0, 0);
     if (hovered.parent && !hovered.parent.removed) {
-      ctx.globalAlpha = 0.35; ctx.strokeStyle = hsl(hovered.hue, 80, 70, 0.6); ctx.lineWidth = 1;
+      ctx.globalAlpha = 0.35 * ha; ctx.strokeStyle = hsl(hovered.hue, 80, 70, 0.6); ctx.lineWidth = 1;
       ctx.setLineDash([3, 5]); ctx.beginPath(); ctx.moveTo(hovered.cx, hovered.cy); ctx.lineTo(hovered.parent.cx, hovered.parent.cy); ctx.stroke(); ctx.setLineDash([]);
     }
-    ctx.globalAlpha = 0.8;
+    ctx.globalAlpha = 0.8 * ha;
     ctx.drawImage(sprite(hovered.hue), hovered.cx - 22, hovered.cy - 22, 44, 44);
   }
   for (const c of cols.values()) {
@@ -796,28 +1353,41 @@ function frame(now) {
       const growing = c.energy > 0 ? 1 : 0;
       for (let k = 0; k < c.tips.length; k++) {
         const tp = c.tips[k];
-        const a = 0.25 + 0.2 * Math.sin(t * 2.5 + k * 1.7 + c.oid) + 0.35 * growing + 0.3 * pulse;
-        const s = 14 + 8 * growing + 10 * pulse;
+        const a = 0.25 + 0.2 * Math.sin(t * 2.5 + k * 1.7 + c.oid) + 0.35 * growing + 0.3 * pulse + 0.3 * c.I;
+        const s = 14 + 8 * growing + 10 * pulse + 12 * c.I;
         // the tip feels its way: it nudges back and forth along its heading and sways sideways
         const sn = 2.5 * Math.sin(t * 3.1 + k * 2.3), sw = 1.5 * Math.sin(t * 1.9 + k);
         const x = tp.x + Math.cos(tp.ang) * sn - Math.sin(tp.ang) * sw, y = tp.y + Math.sin(tp.ang) * sn + Math.cos(tp.ang) * sw;
-        ctx.globalAlpha = clamp(a, 0, 1);
+        ctx.globalAlpha = clamp(a, 0, 1) * c.alpha;
         ctx.drawImage(spr, x - s / 2, y - s / 2, s, s);
       }
     }
     const ca = c.alpha;
-    if (ca > 0.01) {
+    if (ca > 0.01 && c.mush) drawMushroom(c, now, t);
+    else if (ca > 0.01) {
       // nucleus: beats with every wave it sends out
-      const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 900) : 0;
-      const s = (c.active ? 28 : 20) * (1 + 0.6 * b);
-      ctx.globalAlpha = ca * ((c.active ? 0.18 + 0.08 * Math.sin(t * 1.3 + c.oid) : 0.1 + 0.06 * Math.sin(t * 0.6 + c.oid)) + 0.5 * b);
+      const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 900) : 0, I = c.I;
+      const s = (c.active ? 28 + 54 * I : 20) * (1 + 0.6 * b);
+      ctx.globalAlpha = ca * ((c.active ? 0.18 + 0.14 * I + (0.08 + 0.1 * I) * Math.sin(t * (1.3 + 4 * I) + c.oid) : 0.1 + 0.06 * Math.sin(t * 0.6 + c.oid)) + 0.5 * b);
       ctx.drawImage(spr, c.cx - s / 2, c.cy - s / 2, s, s);
+      // hot: a flickering white core and a slowly turning corona of flares
+      if (I > 0.3) {
+        const h = (I - 0.3) / 0.7, cs = 18 + 26 * h * (1 + 0.12 * Math.sin(t * 13 + c.oid));
+        ctx.globalAlpha = ca * h * 0.9; ctx.drawImage(sprite(c.hue + 15), c.cx - cs / 2, c.cy - cs / 2, cs, cs);
+        const n = 7, rl = 22 + 46 * h, dir = c.oid % 2 ? 1 : -1;
+        for (let k = 0; k < n; k++) {
+          const a = t * 0.35 * dir + k * TAU / n, fl = 0.55 + 0.45 * Math.sin(t * 5 + k * 1.9 + c.oid);
+          ctx.setTransform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), c.cx, c.cy);
+          ctx.globalAlpha = ca * h * 0.7 * fl; ctx.drawImage(spr, 8, -4, rl * fl, 8);
+        }
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
     }
     for (let k = c.fruits.length - 1; k >= 0 && k >= c.fruits.length - 6; k--) {
       const f = c.fruits[k], age = now - f.t;
       if (age > 4000) break;
       const p = age / 4000;
-      ctx.globalAlpha = 0.9 * (1 - p); const s = 14 + 36 * p;
+      ctx.globalAlpha = 0.9 * (1 - p) * c.alpha; const s = 14 + 36 * p;
       ctx.drawImage(sprite(f.hue), f.x - s / 2, f.y - s / 2, s, s);
     }
   }
@@ -830,14 +1400,15 @@ function frame(now) {
     ctx.globalAlpha = 0.9 * (1 - p * 0.6);
     ctx.drawImage(sprite(q.hue), x - 6, y - 6, 12, 12);
   }
-  drawCaptions(now);
+  drawMeters(now, t);
+  drawBadges(now);
   ctx.globalAlpha = 1;
   if (PERF) {
     const js = performance.now() - jsStart;
     perf.n++; perf.js += js; perf.jsMax = Math.max(perf.jsMax, js);
     if (!perf.t0) perf.t0 = now;
     if (now - perf.t0 >= 2000) {
-      perf.out = `${(perf.n * 1000 / (now - perf.t0)).toFixed(0)} fps · js ${(perf.js / perf.n).toFixed(2)} ms (max ${perf.jsMax.toFixed(1)}) · ${saps.length} sap · ${spores.length} spores · ${waves.length} waves`;
+      perf.out = `${(perf.n * 1000 / (now - perf.t0)).toFixed(0)} fps · js ${(perf.js / perf.n).toFixed(2)} ms (max ${perf.jsMax.toFixed(1)}) · ${saps.length} sap · ${spores.length} spores · ${waves.length} waves · ${[...cols.values()].reduce((n, c) => n + c.leaves.length, 0) + falling.length} leaves`;
       perf.n = 0; perf.js = 0; perf.jsMax = 0; perf.t0 = now;
     }
     ctx.globalCompositeOperation = "source-over"; ctx.fillStyle = "#9fb3c8"; ctx.font = "12px ui-monospace, monospace";

@@ -7,7 +7,6 @@ Reads <config>/sessions/<pid>.json (who is alive) and tails the .jsonl transcrip
 bytes of each file.
 """
 import glob
-import collections
 import json
 import os
 import queue
@@ -26,7 +25,6 @@ MAX_EVENTS = 500          # events kept per session (for the snapshot)
 INITIAL_BYTES = 4 << 20   # on discovering a transcript, read only its tail
 DEAD_TTL = 60             # a finished session is kept 1 min (the views hide it after 10 s idle)
 POLL_S = 1.0
-RATE_WINDOW_MS = 60_000  # token rate: fresh tokens over the last minute
 PROC = os.path.isdir("/proc")
 CLK_TCK = os.sysconf("SC_CLK_TCK") if PROC else 100
 PAGE = os.sysconf("SC_PAGE_SIZE") if PROC else 4096
@@ -263,12 +261,6 @@ class Tail:
         self.first = self.last = None
         self.busy = False  # the agent has not finished its turn (waiting on the model or a tool)
         self.meta = {}
-        # token usage: totals, the context of the last call, and fresh tokens per call for the rate.
-        # A message is written once per content block with the same usage, so count each id once.
-        self.tok = [0, 0, 0, 0]  # input, cache creation, cache read, output
-        self.ctx = 0
-        self.msg_usage = {}
-        self.recent = collections.deque()  # (ms, fresh tokens)
         if agent:  # subagent: description and type live in agent-<id>.meta.json
             try:
                 with open(path[:-6] + ".meta.json") as f:
@@ -278,29 +270,6 @@ class Tail:
                 self.model = m.get("model") or m.get("pickedEffortModel")
             except Exception:
                 pass
-
-    def usage(self, now_ms):
-        while self.recent and now_ms - self.recent[0][0] > RATE_WINDOW_MS:
-            self.recent.popleft()
-        i, cc, cr, o = self.tok
-        return {"tok": i + cc + o, "out": o, "cr": cr, "ctx": self.ctx,
-                "tpm": sum(n for _, n in self.recent) * 60_000 // RATE_WINDOW_MS}
-
-    def add_usage(self, mid, u, tms):
-        vals = tuple(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
-                                                   "cache_read_input_tokens", "output_tokens"))
-        old = self.msg_usage.get(mid, (0, 0, 0, 0))
-        if vals == old:
-            return
-        self.msg_usage[mid] = vals
-        if len(self.msg_usage) > 64:
-            self.msg_usage.pop(next(iter(self.msg_usage)))
-        d = [a - b for a, b in zip(vals, old)]
-        self.tok = [a + b for a, b in zip(self.tok, d)]
-        self.ctx = vals[0] + vals[1] + vals[2]
-        fresh = d[0] + d[1] + d[3]
-        if tms and fresh > 0:
-            self.recent.append((tms, fresh))
 
     def info(self):
         return {"model": self.model, "effort": self.effort, "first": self.first, "last": self.last,
@@ -343,8 +312,6 @@ class Tail:
                     self.model = model
                 if d.get("effort"):
                     self.effort = d["effort"]
-                if isinstance(m, dict) and isinstance(m.get("usage"), dict) and m.get("id"):
-                    self.add_usage(m["id"], m["usage"], ts_ms(d["timestamp"]) if d.get("timestamp") else None)
                 # the turn goes on only after a tool call; StructuredOutput is how workflow agents finish
                 if isinstance(m, dict) and m.get("stop_reason"):
                     tools = [c.get("name") for c in m.get("content") or [] if isinstance(c, dict) and c.get("type") == "tool_use"]
@@ -414,7 +381,7 @@ def tree_stats(pid, table, kids):
 
 
 def update_stats(now):
-    """Fill p["stats"] for the live sessions: cpu % (100 = one core), rss MB, tokens per agent."""
+    """Fill p["stats"] for the live sessions: cpu % (100 = one core) and rss MB of the process tree."""
     live = [p for p in plants.values() if p["alive"]]
     if not live:
         return
@@ -423,10 +390,9 @@ def update_stats(now):
         table = proc_table()
         for q, row in table.items():
             kids.setdefault(row[0], []).append(q)
-    now_ms = int(now * 1000)
     out = {}
     for p in live:
-        st = {"cpu": None, "rss": None, "procs": 0, "main": {}, "agents": {}}
+        st = {"cpu": None, "rss": None, "procs": 0}
         if table and p.get("pid") in table:
             ticks, rss, n = tree_stats(p["pid"], table, kids)
             prev = p.get("_ticks")
@@ -437,12 +403,6 @@ def update_stats(now):
             p["_ticks"] = (ticks, now)
             st["rss"] = round(rss * PAGE / 1048576)
             st["procs"] = n
-        for t in p["tails"].values():
-            u = t.usage(now_ms)
-            if not t.agent:
-                st["main"] = u
-            elif t.busy or u["tpm"] or now_ms - (t.last or 0) < 300_000:
-                st["agents"][t.agent] = u
         p["stats"] = st
         out[p["id"]] = st
     broadcast({"type": "stats", "s": out})

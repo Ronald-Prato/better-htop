@@ -37,11 +37,11 @@ If it starts without a display in the environment (over SSH, from a service or a
 - **A neon sphere** rises with each event, showing what the agent just did as an icon painted on its surface. The sphere sways a little, so the icon bends like a fisheye; it fades in sliding up, stays while events keep coming, then slides up and fades out a few seconds later. It sits on the nucleus of a big colony, and above a small colony or a mushroom so it does not hide them.
 - **Sap** runs along the hyphae: towards the nucleus when the agent reads, out to the tips when it edits, runs commands or spawns agents.
 - **Waves** of light spread through a colony on every event, and each colony has a heartbeat, faster while it works. **Spores** drift off the active tips.
-- **Intensity**: a colony glows brighter the more tokens per minute it uses, the more CPU its process tree burns and the more events it sends. Two meters around the nucleus show CPU (amber, left) and tokens per minute (right); a process tree burning CPU sends embers up from the nucleus.
+- **Resources**: the more CPU and memory a session's process tree uses, the thicker and brighter its hyphae, and a tree burning CPU sends embers up from the nucleus. Its heartbeat, sap and spores also quicken with the resources it uses and the events it sends.
 - **Subagents are mushrooms** that sprout on their parent's hyphae near where it was working, grow as they work, and release their spores and wilt when they finish. Sessions launched by another session grow near it, linked by a curve with packets flowing down it, and orbit their parent's nucleus as small motes while they work.
 - **Leaves** grow on the hyphae of a colony that delegates (trifoliate ones for a workflow). While its subagents work, new leaves keep sprouting, sway and glow, and the oldest ones fall.
 - Colonies fade in when they start or work again, and fade out once idle for 10 seconds.
-- Hovering a colony shows its name, model, effort, how long it has been running, what it is doing now, and its CPU, memory, processes and tokens (per minute, total and context).
+- Hovering a colony shows its name, model, effort, how long it has been running, what it is doing now, and the CPU, memory and number of processes of its process tree.
 
 The icon comes from the tool call. `agents/server.py` (`action()`) splits shell commands into their parts, so `cd x && git commit` counts as a commit and `grep "git push"` as a search:
 
@@ -52,7 +52,7 @@ agents/launch.sh            # starts the server and opens the view fullscreen on
 agents/launch.sh garden     # an alternative view: one plant per agent
 ```
 
-`agents/server.py` (standard library only) reads `~/.claude*/sessions/` to know who is alive and tails each session's `.jsonl` transcript, sending compact events to the page over SSE on `127.0.0.1:47321`, plus once a second the CPU and memory of each session's process tree (from `/proc`) and its token usage. The page draws on a 2D canvas: the grown mycelium is drawn once onto an accumulating layer, and only the moving parts are redrawn every frame (about 11% of one core on the GPU and renderer processes at 60 Hz). Add `#perf` to the URL to see fps and JS time per frame.
+`agents/server.py` (standard library only) reads `~/.claude*/sessions/` to know who is alive and tails each session's `.jsonl` transcript, sending compact events to the page over SSE on `127.0.0.1:47321`, plus once a second the CPU and memory of each session's process tree (from `/proc`). The page draws on a 2D canvas: the grown mycelium is drawn once onto an accumulating layer, and only the moving parts are redrawn every frame (about 11% of one core on the GPU and renderer processes at 60 Hz). Add `#perf` to the URL to see fps and JS time per frame.
 
 Icons: [Lucide](https://lucide.dev) (ISC) and [Simple Icons](https://simpleicons.org) (CC0), inlined in the page.
 

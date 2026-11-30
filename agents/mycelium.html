@@ -171,7 +171,7 @@ class Colony {
     this.sporeAcc = 0; this.sapAcc = 0;
     this.act = null; this.prevAct = null; this.actAt = 0; this.bumpAt = 0; this.desc = ""; this.flashIn = 0; this.flashLast = 0;
     // intensity (0..1, smoothed) from tokens per minute, CPU of the process tree and event rate
-    this.I = 0; this.tokI = 0; this.cpuI = 0; this.evRate = 0; this.emberAcc = 0;
+    this.I = 0; this.cpuI = 0; this.res = 0; this.drawnRes = 0; this.evRate = 0; this.emberAcc = 0;
     // delegation: leaves on the hyphae and the children working right now
     this.leaves = []; this.leafAcc = 0; this.spawnKind = "leaf"; this.kidList = []; this.wasActive = null;
     // a subagent is a mushroom on its parent's hyphae: no hyphae of its own, it grows as it works
@@ -402,10 +402,13 @@ function apply(sid, ev) {
 function drawSeg(g, c, x1, y1, x2, y2, w, a) {
   trailDirty = true;
   g.globalCompositeOperation = "lighter";
-  g.strokeStyle = segColor(c, a); g.lineWidth = w; g.lineCap = "round";
+  g.strokeStyle = segColor(c, a); g.lineWidth = segWidth(c, w); g.lineCap = "round";
   g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
 }
-const segColor = (c, a) => hsl(c.hue, 70, 58, 0.38 * a);
+// the more resources a session uses (CPU and memory of its processes), the thicker and brighter
+// its hyphae; drawnRes is the level the accumulated layer was last drawn with
+const segColor = (c, a) => hsl(c.hue, 70 + 15 * c.drawnRes, 58 + 10 * c.drawnRes, Math.min(1, 0.38 * (1 + 0.8 * c.drawnRes) * a));
+const segWidth = (c, w) => w * (1 + 2.5 * c.drawnRes); // up to 3.5x
 function drawNucleus(g, c) {
   g.globalCompositeOperation = "lighter";
   g.fillStyle = hsl(c.hue, 80, 70, 0.5 * c.alpha); g.beginPath(); g.arc(c.cx, c.cy, 2.5, 0, TAU); g.fill();
@@ -429,9 +432,10 @@ function rebuild() {
   tx.globalCompositeOperation = "lighter"; tx.lineCap = "round";
   for (const c of cols.values()) {
     const a = c.drawnAlpha = c.alpha;
+    c.drawnRes = resLevel(c);
     if (a <= 0.01) continue;
     for (const w of [0.7, 1.0, 1.1, 1.2, 1.7]) {
-      tx.strokeStyle = segColor(c, a); tx.lineWidth = w; tx.beginPath();
+      tx.strokeStyle = segColor(c, a); tx.lineWidth = segWidth(c, w); tx.beginPath();
       let any = false;
       for (let j = 0; j < c.segs.length; j += 5) if (c.segs[j + 4] === w) { tx.moveTo(c.segs[j], c.segs[j + 1]); tx.lineTo(c.segs[j + 2], c.segs[j + 3]); any = true; }
       if (any) tx.stroke();
@@ -707,8 +711,11 @@ function finished(c) {
 }
 
 // ---------- measurement: intensity, active children ----------
-// intensity mixes tokens per minute, CPU of the session's process tree (sessions only:
-// subagents share their session's process) and the event rate; any one of them high is enough
+// res: the resources a session uses, CPU of its process tree (mostly) and memory, smoothed slowly;
+// it drives how thick and bright the hyphae are. Subagents share their session's process.
+// I (intensity) mixes res and the event rate, and drives the heartbeat, sap and spores
+const resLevel = (c) => Math.round(c.res * 10) / 10;
+let needResRedraw = false, lastResRedraw = 0;
 function measure(dt) {
   for (const c of cols.values()) c.kidList.length = 0;
   for (const c of cols.values()) if (c.parent && !c.parent.removed && !c.removed && c.active) c.parent.kidList.push(c);
@@ -717,11 +724,14 @@ function measure(dt) {
     const act = c.active;
     c.evRate *= decay;
     const st = (sessions.get(c.sid) || {}).stats;
-    const u = st ? (c.agent === null ? st.main : (st.agents || {})[c.agent]) : null;
-    const tokT = u && u.tpm ? Math.sqrt(clamp(u.tpm / 40000, 0, 1)) : 0;
-    const cpuT = c.agent === null && st && st.cpu != null ? clamp(st.cpu / 120, 0, 1) : 0;
-    c.tokI += (tokT - c.tokI) * k; c.cpuI += (cpuT - c.cpuI) * k;
-    const target = (1 - (1 - 0.85 * c.tokI) * (1 - 0.85 * c.cpuI) * (1 - 0.6 * clamp(c.evRate / 12, 0, 1))) * (act ? 1 : 0.35);
+    const own = c.agent === null && st;
+    const cpuT = own && st.cpu != null ? clamp((st.cpu - 3) / 120, 0, 1) : 0; // an idle session still uses 1-3 %
+    const memT = own && st.rss != null ? clamp((st.rss - 400) / 3000, 0, 1) : 0;
+    c.cpuI += (cpuT - c.cpuI) * k;
+    const resT = 1 - (1 - Math.sqrt(cpuT)) * (1 - 0.6 * memT);
+    c.res += (resT - c.res) * (1 - Math.exp(-dt / 2.5));
+    if (resLevel(c) !== c.drawnRes) needResRedraw = true;
+    const target = (1 - (1 - 0.85 * c.res) * (1 - 0.6 * clamp(c.evRate / 12, 0, 1))) * (act ? 1 : 0.35);
     c.I += (target - c.I) * k;
     // a child that just finished: the mushroom releases its spores, the parent pulses
     if (c.parent && c.wasActive === true && !act) finished(c);
@@ -734,34 +744,14 @@ function measure(dt) {
   }
 }
 
-// meters around the nucleus: CPU on the left (amber), tokens per minute on the right (the colony's hue),
-// and one orbiting mote per child that is working right now
-const GAUGE_SPAN = Math.PI - 0.8;
+// one mote orbiting the nucleus per child session that is working right now
 function drawMeters(now, t) {
-  ctx.lineCap = "round";
   for (const c of cols.values()) {
     const ca = c.alpha;
     if (ca <= 0.01 || c.mush) continue;
-    const R = badgeR(c) * 0.62 + 8 * c.I, act = c.active;
-    const vis = ca * (act ? 1 : 0.45);
-    ctx.lineWidth = 2;
-    if (c.agent === null) {
-      const a0 = Math.PI / 2 + 0.4;
-      ctx.globalAlpha = vis * 0.14; ctx.strokeStyle = "hsl(32,90%,60%)";
-      ctx.beginPath(); ctx.arc(c.cx, c.cy, R, a0, a0 + GAUGE_SPAN); ctx.stroke();
-      if (c.cpuI > 0.01) {
-        ctx.globalAlpha = vis * (0.55 + 0.45 * c.cpuI);
-        ctx.beginPath(); ctx.arc(c.cx, c.cy, R, a0, a0 + GAUGE_SPAN * c.cpuI); ctx.stroke();
-      }
-    }
-    const b0 = Math.PI / 2 - 0.4;
-    ctx.globalAlpha = vis * 0.14; ctx.strokeStyle = hsl(c.hue, 90, 72, 1);
-    ctx.beginPath(); ctx.arc(c.cx, c.cy, R, b0 - GAUGE_SPAN, b0); ctx.stroke();
-    if (c.tokI > 0.01) {
-      ctx.globalAlpha = vis * (0.55 + 0.45 * c.tokI);
-      ctx.beginPath(); ctx.arc(c.cx, c.cy, R, b0 - GAUGE_SPAN * c.tokI, b0); ctx.stroke();
-    }
     const kids = c.kidList.filter((k) => !k.mush), n = Math.min(kids.length, 10);
+    if (!n) continue;
+    const R = badgeR(c) * 0.62 + 8 * c.I, vis = ca * (c.active ? 1 : 0.45);
     for (let k = 0; k < n; k++) {
       const a = t * (0.7 + 0.15 * n) + k * TAU / n, orb = R + 9 + 2 * Math.sin(t * 2 + k);
       ctx.globalAlpha = vis * (0.75 + 0.25 * Math.sin(t * 5 + k));
@@ -998,9 +988,17 @@ function colonyBounds(c) {
   return c.bounds;
 }
 // where the sphere sits: on the nucleus of a big colony; above a small one, so it does not hide it
+// 1 while the colony is small (the sphere goes above it), 0 once it is big (on the nucleus)
+function smallness(c) {
+  if (c.mush) return 1;
+  const r = badgeR(c), b = colonyBounds(c);
+  return clamp((5 * r - b.ext) / (1.8 * r), 0, 1);
+}
+// bigger on the nucleus of a big colony, where there is room for it
+const sphereR = (c) => badgeR(c) * (1 + 0.5 * (1 - smallness(c)));
 function sphereY(c, r) {
   if (c.mush) return c.cy - c.capS - r - 4; // just above the cap
-  const b = colonyBounds(c), small = clamp((5 * r - b.ext) / (1.8 * r), 0, 1);
+  const b = colonyBounds(c), small = smallness(c);
   const above = Math.max(r + 6, b.top - r - 8);
   return c.cy + (Math.min(c.cy, above) - c.cy) * small;
 }
@@ -1013,14 +1011,17 @@ function drawBadges(now) {
     if (f <= 0.01) { c.sphShown = false; continue; }
     const pc = c.actAt ? Math.min(1, (now - c.actAt) / POP_MS) : 1, pb = c.bumpAt ? Math.min(1, (now - c.bumpAt) / POP_MS) : 1;
     const pop = (0.9 + 0.1 * st.pi) + 0.12 * Math.sin(pc * Math.PI) * (1 - pc) + 0.07 * Math.sin(pb * Math.PI) * (1 - pb);
-    const r = badgeR(c) * pop;
+    // size and anchor follow the colony gently while it grows, and start where they should
+    const tr = sphereR(c), ease = c.sphShown && c.sphR != null ? Math.min(1, bdt * 3) : 1;
+    c.sphR = c.sphR == null ? tr : c.sphR + (tr - c.sphR) * ease;
+    const r = c.sphR * pop;
     // the anchor follows the colony gently while it grows, and starts where it should when it appears
-    const ty = sphereY(c, badgeR(c));
+    const ty = sphereY(c, c.sphR);
     c.sphY = c.sphShown && c.sphY != null ? c.sphY + (ty - c.sphY) * Math.min(1, bdt * 3) : ty;
     c.sphShown = true;
     const err = c.act === "err", x = c.cx, y = c.sphY + st.dy;
     // sway: it turns a little on two axes, and spins into place as it appears
-    const yaw = 0.42 * Math.sin(t * 0.9 + c.oid * 1.7) + 0.9 * (1 - st.pi), pitch = 0.2 * Math.sin(t * 0.7 + c.oid);
+    const yaw = 0.15 * Math.sin(t * 0.6 + c.oid * 1.7) + 0.35 * (1 - st.pi), pitch = 0.06 * Math.sin(t * 0.5 + c.oid);
     // dark glass behind, so the icon reads over the hyphae
     ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = f * 0.72;
     ctx.fillStyle = "#04060b"; ctx.beginPath(); ctx.arc(x, y, r * 0.98, 0, TAU); ctx.fill();
@@ -1118,7 +1119,7 @@ document.addEventListener("mouseleave", () => { mouse = null; });
 function colonyAt(x, y) {
   for (const c of cols.values()) if (c.alpha > 0.05) {
     if (Math.hypot(c.cx - x, c.cy - y) < (c.mush ? c.capS + 6 : 14)) return c;
-    if (c.sphShown && flashLevel(c, performance.now()) > 0.3 && Math.hypot(c.cx - x, c.sphY - y) < badgeR(c)) return c;
+    if (c.sphShown && flashLevel(c, performance.now()) > 0.3 && Math.hypot(c.cx - x, c.sphY - y) < (c.sphR || badgeR(c))) return c;
   }
   const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
   let best = null, bd = 1e9;
@@ -1139,7 +1140,7 @@ function renderHighlight(c) {
   hlx.globalCompositeOperation = "lighter"; hlx.lineCap = "round";
   hlx.strokeStyle = hsl(c.hue, 85, 72, 0.75);
   for (const w of [0.7, 1.0, 1.1, 1.2, 1.7]) {
-    hlx.lineWidth = w + 0.6; hlx.beginPath();
+    hlx.lineWidth = segWidth(c, w) + 0.6; hlx.beginPath();
     for (let j = 0; j < c.segs.length; j += 5) if (c.segs[j + 4] === w) { hlx.moveTo(c.segs[j], c.segs[j + 1]); hlx.lineTo(c.segs[j + 2], c.segs[j + 3]); }
     hlx.stroke();
   }
@@ -1197,21 +1198,14 @@ function fillTip(c) {
     `<span class="muted">${c.dead ? "ran for" : "running"} ${esc(fmtDur(end - start))}</span>` +
     `</div>` + metricsHtml(c, m) + `</div>`;
 }
-function fmtTok(n) {
-  if (!(n >= 0)) return "—";
-  if (n < 1000) return String(Math.round(n));
-  if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + "k";
-  return (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + "M";
-}
 const fmtMB = (mb) => (mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : mb + " MB");
 function metricsHtml(c, m) {
-  const st = m.stats || {}, u = (c.agent === null ? st.main : (st.agents || {})[c.agent]) || null;
+  const st = m.stats || {};
   const cell = (val, label, bar, color) => `<div class="metric"><b>${esc(val)}</b><span>${label}</span>` +
     (bar != null ? `<div class="bar"${color ? ` style="--c:${color}"` : ""}><i style="width:${Math.round(clamp(bar, 0, 1) * 100)}%"></i></div>` : "") + `</div>`;
   let h = "";
   if (c.agent === null && st.cpu != null)
     h += cell(Math.round(st.cpu) + " %", "cpu", c.cpuI, "hsl(32 95% 62%)") + cell(fmtMB(st.rss), "memory") + cell(String(st.procs), "processes");
-  if (u && u.tok) h += cell(fmtTok(u.tpm) + "/min", "tokens", c.tokI) + cell(fmtTok(u.tok), "used") + cell(fmtTok(u.ctx), "context");
   const kids = c.kidList;
   return (h ? `<div class="metrics">${h}</div>` : "") + (kids.length
     ? `<div class="kids">${kids.slice(0, 12).map((k) => `<i style="color:hsl(${Math.round(k.hue)} 85% 68%);background:currentColor"></i>`).join("")}` +
@@ -1315,6 +1309,7 @@ function frame(now) {
     }
     if (c.alpha !== c.drawnAlpha) fading = true;
   }
+  if (needResRedraw && now - lastResRedraw > 600) { needRebuild = true; needResRedraw = false; lastResRedraw = now; lastRebuild = 0; }
   if ((needRebuild && now - lastRebuild > 1500) || (fading && now - lastRebuild > 120)) rebuild();
 
   if (trailDirty && now - lastGlow > 120) { updateGlow(); lastGlow = now; }

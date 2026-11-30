@@ -38,7 +38,8 @@ If it starts without a display in the environment (over SSH, from a service or a
 - **Sap** runs along the hyphae: towards the nucleus when the agent reads, out to the tips when it edits, runs commands or spawns agents.
 - **Waves** of light spread through a colony on every event, and each colony has a heartbeat, faster while it works. **Spores** drift off the active tips.
 - **Intensity**: a colony glows brighter the more tokens per minute it uses, the more CPU its process tree burns and the more events it sends. Two meters around the nucleus show CPU (amber, left) and tokens per minute (right); a process tree burning CPU sends embers up from the nucleus.
-- **Subagents are mushrooms** that sprout on their parent's hyphae near where it was working, grow as they work, and release their spores and wilt when they finish. Sessions launched by another session grow near it, linked by a curve with packets flowing down it.
+- **Subagents are mushrooms** that sprout on their parent's hyphae near where it was working, grow as they work, and release their spores and wilt when they finish. Sessions launched by another session grow near it, linked by a curve with packets flowing down it, and orbit their parent's nucleus as small motes while they work.
+- **Leaves** grow on the hyphae of a colony that delegates (trifoliate ones for a workflow). While its subagents work, new leaves keep sprouting, sway and glow, and the oldest ones fall.
 - Colonies fade in when they start or work again, and fade out once idle for 10 seconds.
 - Hovering a colony shows its name, model, effort, how long it has been running, what it is doing now, and its CPU, memory, processes and tokens (per minute, total and context).
 

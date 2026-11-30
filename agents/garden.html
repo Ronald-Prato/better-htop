@@ -234,12 +234,16 @@ function spawnFall(p, l) {
 }
 
 // ---------- layout and network ----------
-let order = [];
+let order = [], shownKey = "";
+// a session idle for 10 s or more is not shown until it works again
+const HIDE_MS = 10e3;
+const shown = (p) => (p.meta.alive && p.meta.status === "busy") || Date.now() - (p.meta.statusAt || 0) < HIDE_MS;
 function layout() {
-  order = [...plants.values()].sort((a, b) => (a.meta.cwd || "").localeCompare(b.meta.cwd || "") || a.meta.started - b.meta.started);
+  order = [...plants.values()].filter(shown).sort((a, b) => (a.meta.cwd || "").localeCompare(b.meta.cwd || "") || a.meta.started - b.meta.started);
   const n = Math.max(1, order.length);
   const slot = W / n;
   order.forEach((p, i) => { p.x = slot * (i + 0.5); p.slotW = slot; p.dirty = true; });
+  shownKey = order.map(p => p.meta.id).sort().join();
 }
 function upsert(meta) {
   let p = plants.get(meta.id);
@@ -269,6 +273,7 @@ let lastFrame = performance.now();
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now;
+  if ([...plants.values()].filter(shown).map(p => p.meta.id).sort().join() !== shownKey) layout();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(bg, 0, 0);
   const t = now / 1000;

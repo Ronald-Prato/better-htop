@@ -22,7 +22,7 @@ PORT = int(os.environ.get("AGENTS_PORT", "47321"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_EVENTS = 500          # events kept per session (for the snapshot)
 INITIAL_BYTES = 4 << 20   # on discovering a transcript, read only its tail
-DEAD_TTL = 15 * 60        # a finished session stays 15 min, fading out
+DEAD_TTL = 60             # a finished session is kept 1 min (the views hide it after 10 s idle)
 POLL_S = 1.0
 
 lock = threading.Lock()
@@ -107,6 +107,7 @@ class Tail:
         self.off, self.buf, self.size = None, b"", -1
         self.model = self.effort = None
         self.first = self.last = None
+        self.busy = False  # the agent has not finished its turn (waiting on the model or a tool)
         self.meta = {}
         if agent:  # subagent: description and type live in agent-<id>.meta.json
             try:
@@ -119,7 +120,8 @@ class Tail:
                 pass
 
     def info(self):
-        return {"model": self.model, "effort": self.effort, "first": self.first, "last": self.last, **self.meta}
+        return {"model": self.model, "effort": self.effort, "first": self.first, "last": self.last,
+                "busy": self.busy, **self.meta}
 
     def read_new(self):
         try:
@@ -158,6 +160,14 @@ class Tail:
                     self.model = model
                 if d.get("effort"):
                     self.effort = d["effort"]
+                # the turn goes on only after a tool call; StructuredOutput is how workflow agents finish
+                if isinstance(m, dict) and m.get("stop_reason"):
+                    tools = [c.get("name") for c in m.get("content") or [] if isinstance(c, dict) and c.get("type") == "tool_use"]
+                    self.busy = m["stop_reason"] == "tool_use" and "StructuredOutput" not in tools
+            elif d.get("type") == "user" and not d.get("isMeta"):
+                c = (d.get("message") or {}).get("content")
+                if not (isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c)):
+                    self.busy = True  # a new prompt (or a resumed agent)
             ts = d.get("timestamp")
             if ts and d.get("type") in ("assistant", "user"):
                 tms = ts_ms(ts)
@@ -178,7 +188,7 @@ def broadcast(msg):
 
 
 def public(p):
-    return {k: p.get(k) for k in ("id", "name", "cwd", "status", "alive", "started", "deadAt", "info")}
+    return {k: p.get(k) for k in ("id", "name", "cwd", "status", "statusAt", "alive", "started", "deadAt", "info")}
 
 
 def collect_info(p):
@@ -212,6 +222,9 @@ def poll_once():
             seen.add(sid)
             p = plants.get(sid)
             meta = {"name": s.get("name") or sid[:8], "status": s.get("status") or "idle"}
+            # when the status last changed (ms); the views hide sessions idle for 10 s or more
+            meta["statusAt"] = s.get("statusUpdatedAt") or (p and p["status"] == meta["status"] and p["statusAt"]) \
+                or (int(now * 1000) if p else s.get("startedAt", 0))
             if p is None:
                 p = plants[sid] = {
                     "id": sid, "cfg": cfg, "cwd": s.get("cwd", ""), "started": s.get("startedAt", 0),
@@ -225,7 +238,8 @@ def poll_once():
     for sid in list(plants):
         p = plants[sid]
         if p["alive"] and sid not in seen:
-            p.update(alive=False, deadAt=int(now * 1000), status="dead")
+            idle_since = p["statusAt"] if p["status"] != "busy" else int(now * 1000)
+            p.update(alive=False, deadAt=int(now * 1000), status="dead", statusAt=idle_since)
             broadcast({"type": "meta", "plant": public(p)})
         elif not p["alive"] and now * 1000 - p["deadAt"] > DEAD_TTL * 1000:
             del plants[sid]

@@ -134,7 +134,9 @@ const STY = {
   spawn: { len: 7, jit: 0.5, branch: 0.25, w: 1.2 },
 };
 const ENERGY = { explore: 5, bash: 7, edit: 4, other: 3, spawn: 5 };
-const MAXTIPS = 10, DEAD_MS = 15 * 60e3, SUB_IDLE_MS = 10 * 60e3;
+// a colony idle for HIDE_MS or more disappears (fading over FADE_MS) until it works again;
+// a subagent that never closed its turn (killed mid-tool) counts as idle after SUB_STALE_MS
+const MAXTIPS = 10, HIDE_MS = 10e3, FADE_MS = 1500, SUB_STALE_MS = 10 * 60e3;
 const byOid = [null];
 const cols = new Map();      // key -> Colony
 const sessions = new Map();  // sessionId -> meta
@@ -151,7 +153,7 @@ class Colony {
     this.segs = []; this.fruits = []; this.stains = [];
     this.tips = []; this.energy = 0; this.style = "other"; this.rr = 0;
     this.lastEv = 0; this.lastGrow = { x, y }; this.pulse = 0; this.born = performance.now();
-    this.removed = false;
+    this.removed = false; this.drawnAlpha = 1;
     // life: paths of retired tips (where sap keeps flowing) and effect timers
     this.veins = []; this.beat = 0; this.nextBeat = performance.now() + this.r() * 4000;
     this.sporeAcc = 0; this.sapAcc = 0;
@@ -159,22 +161,29 @@ class Colony {
     const n = 3 + Math.floor(this.r() * 3);
     for (let i = 0; i < n; i++) this.tips.push({ x, y, ang: (i / n) * TAU + this.r(), path: [x, y] });
   }
-  get dead() {
+  // ms timestamp since which this colony has been idle, or null while it works
+  get idleSince() {
     const m = sessions.get(this.sid);
-    if (!m || !m.alive) return true;
-    return this.agent !== null && Date.now() - this.lastEv > SUB_IDLE_MS;
+    if (!m) return 0;
+    let since;
+    if (this.agent === null) {
+      if (m.alive && m.status === "busy") return null;
+      since = Math.max(m.statusAt || 0, this.lastEv);
+    } else {
+      const a = ((m.info || {}).agents || {})[this.agent] || {};
+      const last = Math.max(this.lastEv, a.last || 0);
+      if (m.alive && a.busy && Date.now() - last < SUB_STALE_MS) return null;
+      since = a.busy ? last + SUB_STALE_MS : last;
+    }
+    return m.alive ? since : Math.min(since, m.deadAt || since);
   }
-  get deadSince() {
-    const m = sessions.get(this.sid);
-    if (!m || !m.alive) return m && m.deadAt ? m.deadAt : Date.now();
-    return this.lastEv + SUB_IDLE_MS;
+  // hidden: idle for HIDE_MS or more
+  get dead() { const s = this.idleSince; return s !== null && Date.now() - s >= HIDE_MS; }
+  get alpha() {
+    const s = this.idleSince;
+    return s === null ? 1 : clamp(1 - (Date.now() - s - HIDE_MS) / FADE_MS, 0, 1);
   }
-  get alpha() { return this.dead ? clamp(0.6 * (1 - (Date.now() - this.deadSince) / DEAD_MS), 0, 0.6) : 1; }
-  get active() {
-    if (this.dead) return false;
-    if (this.agent === null) { const m = sessions.get(this.sid); return m && m.status === "busy"; }
-    return Date.now() - this.lastEv < 45e3;
-  }
+  get active() { return this.idleSince === null; }
 }
 const yieldable = (o) => { const c = byOid[o]; return !c || c.removed || (c.dead && c.alpha < 0.25); };
 
@@ -377,7 +386,7 @@ function rebuild() {
   tx.clearRect(0, 0, W, H);
   tx.globalCompositeOperation = "lighter"; tx.lineCap = "round";
   for (const c of cols.values()) {
-    const a = c.alpha;
+    const a = c.drawnAlpha = c.alpha;
     if (a <= 0.01) continue;
     for (const w of [0.7, 1.0, 1.1, 1.2, 1.7]) {
       tx.strokeStyle = hsl(c.hue, 70, 58, 0.38 * a); tx.lineWidth = w; tx.beginPath();
@@ -563,7 +572,7 @@ function ambient(now, dt) {
 function drawLinks(now) {
   for (const c of cols.values()) {
     const p = c.parent;
-    if (!p || p.removed || c.removed || c.dead) continue;
+    if (!p || p.removed || p.dead || c.removed || c.dead) continue;
     const dx = c.cx - p.cx, dy = c.cy - p.cy, len = Math.hypot(dx, dy) || 1;
     const mx = (p.cx + c.cx) / 2 - dy / len * len * 0.18, my = (p.cy + c.cy) / 2 + dx / len * len * 0.18;
     ctx.globalAlpha = 0.1; ctx.strokeStyle = hsl(c.hue, 70, 65, 1); ctx.lineWidth = 1;
@@ -744,14 +753,15 @@ function frame(now) {
   // smooth growth: energy is spent a little at a time
   for (const c of cols.values()) {
     if (c.energy <= 0) continue;
+    if (c.dead) { c.energy = 0; continue; } // hidden: it grows again when it works again
     const n = Math.min(c.energy, 1 + Math.ceil(c.energy * 0.05));
     for (let k = 0; k < n; k++) step(c);
     c.energy -= n;
   }
-  // dead colonies fade out (re-render every 5 s while any are fading)
+  // colonies that go idle fade out, and come back when they work again
   let fading = false;
-  for (const c of cols.values()) if (c.dead && c.alpha > 0.01) { fading = true; break; }
-  if ((needRebuild && now - lastRebuild > 1500) || (fading && now - lastRebuild > 5000)) rebuild();
+  for (const c of cols.values()) if (Math.abs(c.alpha - c.drawnAlpha) > 0.04) { fading = true; break; }
+  if ((needRebuild && now - lastRebuild > 1500) || (fading && now - lastRebuild > 120)) rebuild();
 
   if (trailDirty && now - lastGlow > 120) { updateGlow(); lastGlow = now; }
   updateHover(now);
@@ -795,11 +805,12 @@ function frame(now) {
         ctx.drawImage(spr, x - s / 2, y - s / 2, s, s);
       }
     }
-    if (!c.dead) {
+    const ca = c.alpha;
+    if (ca > 0.01) {
       // nucleus: beats with every wave it sends out
       const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 900) : 0;
       const s = (c.active ? 28 : 20) * (1 + 0.6 * b);
-      ctx.globalAlpha = (c.active ? 0.18 + 0.08 * Math.sin(t * 1.3 + c.oid) : 0.1 + 0.06 * Math.sin(t * 0.6 + c.oid)) + 0.5 * b;
+      ctx.globalAlpha = ca * ((c.active ? 0.18 + 0.08 * Math.sin(t * 1.3 + c.oid) : 0.1 + 0.06 * Math.sin(t * 0.6 + c.oid)) + 0.5 * b);
       ctx.drawImage(spr, c.cx - s / 2, c.cy - s / 2, s, s);
     }
     for (let k = c.fruits.length - 1; k >= 0 && k >= c.fruits.length - 6; k--) {

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Opens both views: the agents view (agents/launch.sh) on the left monitor and ambiente
+# fullscreen on the primary one. Quitting ambiente closes the agents window too.
+# Arguments go to ambiente; --no-agents opens only ambiente.
+set -uo pipefail
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+BIN="$DIR/target/release/ambiente"
+STATE="${XDG_CACHE_HOME:-$HOME/.cache}/better-htop-agents"
+
+# Some terminals (macOS over SSH) send LC_CTYPE=UTF-8, which is not a Linux locale;
+# xkbcommon then prints an error about a missing Compose file.
+for v in LC_ALL LC_CTYPE LANG; do
+  [[ "${!v:-}" == "UTF-8" ]] && export "$v=C.UTF-8"
+done
+
+agents=1
+args=()
+for a in "$@"; do
+  case "$a" in
+    --no-agents) agents=0 ;;
+    -h|--help|--list-monitors) agents=0; args+=("$a") ;;
+    *) args+=("$a") ;;
+  esac
+done
+
+if (( agents )); then
+  if "$DIR/agents/launch.sh" >/dev/null 2>"$STATE.launch.log"; then
+    trap 'pkill -f -- "--user-data-dir=$STATE/chrome" 2>/dev/null' EXIT
+  else
+    echo "better-htop: the agents view did not start (see $STATE.launch.log)" >&2
+  fi
+fi
+
+"$BIN" "${args[@]}"

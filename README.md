@@ -35,6 +35,8 @@ cargo build --release
 
 Quit with `Esc` or `q`.
 
+`./better-htop` opens both views at once: the [agents view](#agents-view) on the left monitor and ambiente on the primary one. It passes its arguments to ambiente, and quitting ambiente closes the agents window too. `--no-agents` opens only ambiente. To run it from anywhere, link it into your `PATH`: `ln -s "$PWD/better-htop" ~/.local/bin/better-htop`.
+
 If it starts without a display in the environment (over SSH, from a service or an IDE terminal), it attaches to the desktop session already running on the machine, so the window opens on its monitor.
 
 ## Agents view

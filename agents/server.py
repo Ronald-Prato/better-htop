@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Streams what the live Claude Code sessions on this machine are doing, over SSE.
+"""Streams what the live Claude Code and Codex sessions on this machine are doing, over SSE.
 
-Reads <config>/sessions/<pid>.json (who is alive) and tails the .jsonl transcripts
-(what each one is doing), subagents included. Config dirs are ~/.claude, any
-~/.claude-* and $CLAUDE_CONFIG_DIR. Standard library only; reads only the new
-bytes of each file.
+Claude Code: reads <config>/sessions/<pid>.json (who is alive) and tails the .jsonl
+transcripts (what each one is doing), subagents included. Config dirs are ~/.claude,
+any ~/.claude-* and $CLAUDE_CONFIG_DIR.
+
+Codex: a thread is alive while a codex process (the TUI or an app-server) holds its
+rollout-*.jsonl open, which /proc/<pid>/fd shows; the rollout is tailed the same way.
+
+Standard library only; reads only the new bytes of each file.
 """
 import glob
 import json
@@ -76,6 +80,7 @@ HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\s*(?=\n|$)", r
 QUOTED = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'')  # strings are arguments, not commands
 SEG_SPLIT = re.compile(r"&&|\|\||[;|\n]|\$\(|`")
 PREFIX = {"sudo", "env", "time", "timeout", "nice", "nohup", "exec", "command", "xargs", "stdbuf", "then", "do", "else", "!"}
+WRAPPERS = {"rtk": {"proxy"}}  # programs that run the command after them (rtk git status, rtk proxy nl x)
 TESTS = re.compile(r"^(vitest|jest|pytest|mocha|playwright|cypress)$")
 BUILD = re.compile(r"^(tsc|eslint|prettier|biome|clippy|ruff|mypy|make|cmake|ninja|gradle|mvn|webpack|vite|esbuild|rollup|next)$")
 RUNNERS = {"npx", "pnpx", "bunx"}
@@ -89,6 +94,9 @@ def _words(seg):
         w = w[1:]
     if w:
         w[0] = os.path.basename(w[0])
+    if len(w) > 1 and w[0] in WRAPPERS:
+        w = w[2:] if len(w) > 2 and w[1] in WRAPPERS[w[0]] else w[1:]
+        return _words(" ".join(w))
     return w
 
 
@@ -149,7 +157,7 @@ def _shell_seg(w, writes=False):
         return 5, "rust"
     if p in ("grep", "rg", "ag", "find", "fd", "locate", "jq"):
         return 6, "search"
-    if p in ("cat", "head", "tail", "less", "ls", "tree", "wc", "stat", "file", "sed", "awk", "diff"):
+    if p in ("cat", "head", "tail", "less", "ls", "tree", "wc", "stat", "file", "sed", "awk", "diff", "nl"):
         return 7, "read"
     if p in ("rm", "rmdir", "trash"):
         return 6, "delete"
@@ -305,32 +313,240 @@ class Tail:
                 d = json.loads(line)
             except Exception:
                 continue
-            if d.get("type") == "assistant":
-                m = d.get("message")
-                model = m.get("model") if isinstance(m, dict) else None
-                if model and not model.startswith("<"):
-                    self.model = model
-                if d.get("effort"):
-                    self.effort = d["effort"]
-                # the turn goes on only after a tool call; StructuredOutput is how workflow agents finish
-                if isinstance(m, dict) and m.get("stop_reason"):
-                    tools = [c.get("name") for c in m.get("content") or [] if isinstance(c, dict) and c.get("type") == "tool_use"]
-                    self.busy = m["stop_reason"] == "tool_use" and "StructuredOutput" not in tools
-            elif d.get("type") == "user" and not d.get("isMeta"):
-                c = (d.get("message") or {}).get("content")
-                if not (isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c)):
-                    self.busy = True  # a new prompt (or a resumed agent)
-            ts = d.get("timestamp")
-            if ts and d.get("type") in ("assistant", "user"):
-                tms = ts_ms(ts)
-                if self.first is None:
-                    self.first = tms
-                self.last = tms
             try:
-                evs.extend(parse(d, self.agent))
+                evs.extend(self.consume(d))
             except Exception:
                 continue
         return evs
+
+    def consume(self, d):
+        """One transcript record -> events; also tracks model, effort, busy and first/last."""
+        if d.get("type") == "assistant":
+            m = d.get("message")
+            model = m.get("model") if isinstance(m, dict) else None
+            if model and not model.startswith("<"):
+                self.model = model
+            if d.get("effort"):
+                self.effort = d["effort"]
+            # the turn goes on only after a tool call; StructuredOutput is how workflow agents finish
+            if isinstance(m, dict) and m.get("stop_reason"):
+                tools = [c.get("name") for c in m.get("content") or [] if isinstance(c, dict) and c.get("type") == "tool_use"]
+                self.busy = m["stop_reason"] == "tool_use" and "StructuredOutput" not in tools
+        elif d.get("type") == "user" and not d.get("isMeta"):
+            c = (d.get("message") or {}).get("content")
+            if not (isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c)):
+                self.busy = True  # a new prompt (or a resumed agent)
+        ts = d.get("timestamp")
+        if ts and d.get("type") in ("assistant", "user"):
+            self.seen(ts_ms(ts))
+        return parse(d, self.agent)
+
+    def seen(self, tms):
+        if self.first is None:
+            self.first = tms
+        self.last = tms
+
+
+# ---- Codex: rollout-*.jsonl records -> the same compact events ----
+# Codex names its tools differently; each call is reported under the Claude Code tool name
+# with the same meaning, so the views classify both alike.
+CODEX_TOOLS = {"apply_patch": "Edit", "update_plan": "TodoWrite", "spawn_agent": "Agent", "send_input": "SendMessage",
+               "wait_agent": "Monitor", "wait": "Monitor", "close_agent": "TaskStop", "request_user_input": "AskUserQuestion",
+               "web_search": "WebSearch", "view_image": "Read", "list_mcp_resources": "ListMcpResourcesTool",
+               "read_mcp_resource": "ReadMcpResourceTool"}
+# reported by their own item_completed records (with the command, the query or the path)
+CODEX_ITEM_TOOLS = {"exec_command", "write_stdin", "shell", "local_shell", "container.exec", "web_search", "view_image"}
+NESTED_TOOL = re.compile(r"\btools\.([A-Za-z_][\w$]*)\s*\(")
+PATCH_FILE = re.compile(r"\*\*\* (?:Update|Add|Delete) File: ([^\n\"'\\]+)")
+ROLLOUT_ID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
+
+
+def codex_tool(name, raw, tms, agent):
+    """An event for one Codex tool call; raw is its input or arguments, as text."""
+    if name in CODEX_ITEM_TOOLS:
+        return None
+    if name.startswith("mcp__"):
+        tool = name
+    else:
+        tool = CODEX_TOOLS.get(name, name)
+    d = tool
+    if tool == "Edit":
+        files = [os.path.basename(f.strip()) for f in PATCH_FILE.findall(raw or "")]
+        d = "Edit " + ", ".join(dict.fromkeys(files)) if files else "Edit"
+    return {"t": tms, "k": "tool", "tool": tool, "d": d[:80], "act": action(tool, {}), "a": agent}
+
+
+def codex_command(item):
+    cmd = item.get("command")
+    if isinstance(cmd, list):
+        # ["/bin/zsh", "-lc", "<script>"]: the script is what ran
+        cmd = cmd[-1] if len(cmd) >= 3 and cmd[-2] in ("-c", "-lc") else " ".join(map(str, cmd))
+    return cmd if isinstance(cmd, str) else ""
+
+
+def codex_text(content):
+    for c in content if isinstance(content, list) else []:
+        if isinstance(c, dict) and isinstance(c.get("text"), str) and c["text"].strip():
+            return c["text"]
+    return ""
+
+
+def find_key(o, key, depth=0):
+    if depth > 6:
+        return None
+    if isinstance(o, dict):
+        if isinstance(o.get(key), str):
+            return o[key]
+        o = o.values()
+    if isinstance(o, (list, tuple, type({}.values()))):
+        for v in o:
+            r = find_key(v, key, depth + 1)
+            if r:
+                return r
+    return None
+
+
+def codex_meta(path):
+    """The session_meta payload: the rollout's first record."""
+    try:
+        with open(path, "rb") as f:
+            d = json.loads(f.readline())
+        if d.get("type") == "session_meta" and isinstance(d.get("payload"), dict):
+            return d["payload"]
+    except Exception:
+        pass
+    return {}
+
+
+class CodexTail(Tail):
+    def __init__(self, path, agent):
+        super().__init__(path, None)
+        self.agent = agent
+        self.status_at = 0   # ms of the last start or end of a turn
+        self.prompt = None   # first line of the first prompt, the name when the thread has none
+        if agent:
+            m = codex_meta(path)
+            self.meta = {"desc": find_key(m.get("source"), "agent_nickname"), "type": find_key(m.get("source"), "agent_role")}
+
+    def consume(self, d):
+        t, p = d.get("type"), d.get("payload")
+        if not isinstance(p, dict):
+            return []
+        tms = ts_ms(d.get("timestamp", ""))
+        a = self.agent
+        if t == "turn_context":
+            self.model = p.get("model") or self.model
+            st = (p.get("collaboration_mode") or {}).get("settings") or {}
+            self.effort = p.get("effort") or st.get("reasoning_effort") or self.effort
+            return []
+        if t == "response_item":
+            kind, name = p.get("type"), p.get("name") or ""
+            if kind == "custom_tool_call" and name == "exec":
+                # code mode: one JavaScript cell that calls tools.<name>(...) inside
+                self.seen(tms)
+                raw = p.get("input") or ""
+                out = []
+                for n in dict.fromkeys(NESTED_TOOL.findall(raw)):
+                    ev = codex_tool(n, raw, tms, a)
+                    if ev:
+                        out.append(ev)
+                return out
+            if kind in ("custom_tool_call", "function_call"):
+                self.seen(tms)
+                ev = codex_tool(name, p.get("input") or p.get("arguments") or "", tms, a)
+                return [ev] if ev else []
+            return []
+        if t != "event_msg":
+            return []
+        kind = p.get("type")
+        if kind == "task_started":
+            self.busy, self.status_at = True, tms
+            self.seen(tms)
+            return []
+        if kind in ("task_complete", "turn_aborted"):
+            self.busy, self.status_at = False, tms
+            self.seen(tms)
+            return []
+        if kind != "item_completed" or not isinstance(p.get("item"), dict):
+            return []
+        it = p["item"]
+        it_type = it.get("type")
+        if it_type == "UserMessage":
+            text = codex_text(it.get("content"))
+            if not text.strip() or text.lstrip().startswith("<"):
+                return []
+            self.seen(tms)
+            if self.prompt is None:
+                self.prompt = text.strip().splitlines()[0][:60]
+            return [{"t": tms, "k": "prompt", "a": a}]
+        if it_type == "AgentMessage":
+            self.seen(tms)
+            return [{"t": tms, "k": "text", "a": a}]
+        if it_type == "CommandExecution":
+            self.seen(tms)
+            cmd = codex_command(it)
+            out = [{"t": tms, "k": "tool", "tool": "Bash", "d": describe("Bash", {"command": cmd}),
+                    "act": shell_action(cmd), "a": a}]
+            if it.get("exit_code") not in (0, None) or it.get("status") == "failed":
+                out.append({"t": tms, "k": "err", "a": a})
+            return out
+        if it_type == "Extension" and it.get("kind") == "web.search":
+            self.seen(tms)
+            return [{"t": tms, "k": "tool", "tool": "WebSearch", "d": describe("WebSearch", {"query": it.get("query")}),
+                     "act": "web", "a": a}]
+        if it_type == "ImageView":
+            self.seen(tms)
+            return [{"t": tms, "k": "tool", "tool": "Read", "d": describe("Read", {"path": it.get("path")}),
+                     "act": "read", "a": a}]
+        return []
+
+
+def codex_live(table):
+    """rollout path -> pid of the codex process holding it open (the thread is alive)."""
+    out = {}
+    for pid, row in table.items():
+        if not row[3].startswith(b"codex"):
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            if "/sessions/" in target and os.path.basename(target).startswith("rollout-") and target.endswith(".jsonl"):
+                out[target] = pid
+    return out
+
+
+codex_names = {"mtime": None, "names": {}}
+
+
+def codex_thread_names():
+    """thread id -> name from session_index.jsonl, for the threads that have been named."""
+    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "session_index.jsonl")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if mt != codex_names["mtime"]:
+        names = {}
+        try:
+            with open(path, errors="replace") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if d.get("id") and d.get("thread_name"):
+                        names[d["id"]] = d["thread_name"]
+        except OSError:
+            pass
+        codex_names.update(mtime=mt, names=names)
+    return codex_names["names"]
 
 
 def broadcast(msg):
@@ -340,12 +556,12 @@ def broadcast(msg):
 
 
 def public(p):
-    return {k: p.get(k) for k in ("id", "name", "cwd", "status", "statusAt", "alive", "started", "deadAt", "info", "stats")}
+    return {k: p.get(k) for k in ("id", "src", "name", "cwd", "status", "statusAt", "alive", "started", "deadAt", "info", "stats")}
 
 
 # ---- process stats: CPU and memory of each session's process tree (Linux /proc) ----
 def proc_table():
-    """pid -> (ppid, cpu ticks including reaped children, rss pages)"""
+    """pid -> (ppid, cpu ticks including reaped children, rss pages, command name)"""
     out = {}
     try:
         names = os.listdir("/proc")
@@ -361,7 +577,8 @@ def proc_table():
             continue
         r = s[s.rfind(b")") + 2:].split()
         try:
-            out[int(n)] = (int(r[1]), int(r[11]) + int(r[12]) + int(r[13]) + int(r[14]), int(r[21]))
+            out[int(n)] = (int(r[1]), int(r[11]) + int(r[12]) + int(r[13]) + int(r[14]), int(r[21]),
+                           s[s.find(b"(") + 1:s.rfind(b")")])
         except (IndexError, ValueError):
             continue
     return out
@@ -380,32 +597,49 @@ def tree_stats(pid, table, kids):
     return ticks, rss, n
 
 
-def update_stats(now):
-    """Fill p["stats"] for the live sessions: cpu % (100 = one core) and rss MB of the process tree."""
+def update_stats(now, table, kids):
+    """Fill p["stats"] for the live sessions: cpu % (100 = one core) and rss MB of the process tree.
+
+    A Codex app-server runs several threads in one process tree, so its numbers are split
+    between them: the CPU among the threads in a turn (all of them when none is), the memory evenly.
+    """
     live = [p for p in plants.values() if p["alive"]]
     if not live:
         return
-    table, kids = {}, {}
-    if PROC:
-        table = proc_table()
-        for q, row in table.items():
-            kids.setdefault(row[0], []).append(q)
-    out = {}
+    by_pid = {}
     for p in live:
+        by_pid.setdefault(p.get("pid"), []).append(p)
+    out = {}
+    for pid, group in by_pid.items():
         st = {"cpu": None, "rss": None, "procs": 0}
-        if table and p.get("pid") in table:
-            ticks, rss, n = tree_stats(p["pid"], table, kids)
-            prev = p.get("_ticks")
+        if table and pid in table:
+            ticks, rss, n = tree_stats(pid, table, kids)
+            prev = _pid_ticks.get(pid)
             if prev:
                 dt = now - prev[1]
                 if dt > 0.2:
                     st["cpu"] = round(max(0, ticks - prev[0]) / CLK_TCK / dt * 100, 1)
-            p["_ticks"] = (ticks, now)
+            _pid_ticks[pid] = (ticks, now)
             st["rss"] = round(rss * PAGE / 1048576)
             st["procs"] = n
-        p["stats"] = st
-        out[p["id"]] = st
+        busy = [p for p in group if any(t.busy for t in p["tails"].values())] or group
+        for p in group:
+            mine = dict(st)
+            if len(group) > 1:
+                mine["shared"] = len(group)
+                if mine["cpu"] is not None:
+                    mine["cpu"] = round(mine["cpu"] / len(busy), 1) if p in busy else 0.0
+                if mine["rss"] is not None:
+                    mine["rss"] = round(mine["rss"] / len(group))
+            p["stats"] = mine
+            out[p["id"]] = mine
+    for pid in list(_pid_ticks):
+        if pid not in by_pid:
+            del _pid_ticks[pid]
     broadcast({"type": "stats", "s": out})
+
+
+_pid_ticks = {}  # pid -> (cpu ticks of its tree, when)
 
 
 def collect_info(p):
@@ -426,6 +660,11 @@ def find_transcript(cfg, sid):
 def poll_once():
     now = time.time()
     seen = set()
+    table, kids = {}, {}
+    if PROC:
+        table = proc_table()
+        for q, row in table.items():
+            kids.setdefault(row[0], []).append(q)
     for cfg in CONFIG_DIRS:
         for sf in glob.glob(os.path.join(cfg, "sessions", "*.json")):
             try:
@@ -446,13 +685,15 @@ def poll_once():
                 or (int(now * 1000) if p else s.get("startedAt", 0))
             if p is None:
                 p = plants[sid] = {
-                    "id": sid, "cfg": cfg, "cwd": s.get("cwd", ""), "started": s.get("startedAt", 0),
+                    "id": sid, "src": "claude", "cfg": cfg, "cwd": s.get("cwd", ""), "started": s.get("startedAt", 0),
                     "alive": True, "deadAt": None, "tails": {}, "events": [], "transcript": None, "pid": pid, **meta,
                 }
                 broadcast({"type": "plant", "plant": public(p), "events": []})
             elif any(p[k] != v for k, v in meta.items()) or not p["alive"]:
                 p.update(meta, alive=True, deadAt=None)
                 broadcast({"type": "meta", "plant": public(p)})
+
+    poll_codex(now, table, seen)
 
     for sid in list(plants):
         p = plants[sid]
@@ -467,14 +708,14 @@ def poll_once():
     for p in plants.values():
         if not p["alive"]:
             continue
-        if p["transcript"] is None:
+        if p["transcript"] is None and p["src"] == "claude":
             p["transcript"] = find_transcript(p["cfg"], p["id"])
             if p["transcript"]:
                 p["tails"][p["transcript"]] = Tail(p["transcript"], None)
         if not p["transcript"]:
             continue
         subdir = p["transcript"][:-6] + "/subagents"
-        if os.path.isdir(subdir):
+        if p["src"] == "claude" and os.path.isdir(subdir):
             for root, _, files in os.walk(subdir):
                 for fn in files:
                     if fn.startswith("agent-") and fn.endswith(".jsonl"):
@@ -485,8 +726,11 @@ def poll_once():
         for tail in p["tails"].values():
             new.extend(tail.read_new())
         info = collect_info(p)
-        if info != p.get("info"):
-            p["info"] = info
+        changed = info != p.get("info")
+        p["info"] = info
+        if p["src"] == "codex":
+            changed |= codex_status(p, now)
+        if changed:
             broadcast({"type": "meta", "plant": public(p)})
         if not new:
             continue
@@ -495,7 +739,74 @@ def poll_once():
         del p["events"][:-MAX_EVENTS]
         for ev in new:
             broadcast({"type": "event", "id": p["id"], "ev": ev})
-    update_stats(now)
+    update_stats(now, table, kids)
+
+
+codex_metas = {}  # rollout path -> its session_meta
+
+
+def poll_codex(now, table, seen):
+    """Adds the live Codex threads to plants; a thread spawned by another one is its subagent."""
+    live = codex_live(table) if table else {}
+    for path in list(codex_metas):
+        if path not in live:
+            del codex_metas[path]
+    if not live:
+        return
+    names = codex_thread_names()
+    children = []
+    for path, pid in sorted(live.items()):
+        m = ROLLOUT_ID.search(path)
+        if not m:
+            continue
+        tid = m.group(1)
+        meta = codex_metas.get(path)
+        if meta is None:
+            meta = codex_metas[path] = codex_meta(path)
+        parent = find_key(meta.get("source"), "parent_thread_id")
+        if parent and parent != tid:
+            children.append((path, tid, parent, pid, meta))
+            continue
+        add_codex(path, tid, pid, meta, names, now, seen)
+    for path, tid, parent, pid, meta in children:
+        p = plants.get(parent)
+        if p is not None and p["src"] == "codex":
+            if path not in p["tails"]:
+                p["tails"][path] = CodexTail(path, tid)
+        else:  # its parent is not running here: show it on its own
+            add_codex(path, tid, pid, meta, names, now, seen)
+
+
+def add_codex(path, tid, pid, meta, names, now, seen):
+    seen.add(tid)
+    p = plants.get(tid)
+    if p is None:
+        p = plants[tid] = {
+            "id": tid, "src": "codex", "cfg": None, "cwd": meta.get("cwd", ""),
+            "started": ts_ms(meta["timestamp"]) if meta.get("timestamp") else int(now * 1000),
+            "alive": True, "deadAt": None, "tails": {path: CodexTail(path, None)}, "events": [], "transcript": path,
+            "pid": pid, "name": names.get(tid) or tid[:8], "status": "idle", "statusAt": int(now * 1000),
+        }
+        broadcast({"type": "plant", "plant": public(p), "events": []})
+        return
+    p["pid"] = pid
+    if not p["alive"]:
+        p.update(alive=True, deadAt=None)
+        broadcast({"type": "meta", "plant": public(p)})
+
+
+def codex_status(p, now):
+    """Name and status of a Codex thread from its rollout (it has no session file); True if they changed."""
+    t = p["tails"].get(p["transcript"])
+    if t is None:
+        return False
+    name = codex_thread_names().get(p["id"]) or t.prompt or p["id"][:8]
+    status = "busy" if t.busy else "idle"
+    at = t.status_at or p["statusAt"]
+    if (name, status, at) == (p["name"], p["status"], p["statusAt"]):
+        return False
+    p.update(name=name, status=status, statusAt=at)
+    return True
 
 
 def poller():

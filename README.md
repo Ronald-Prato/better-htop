@@ -41,7 +41,7 @@ If it starts without a display in the environment (over SSH, from a service or a
 
 ## Agents view
 
-`agents/` is a companion view for a second monitor: a live map of the Claude Code sessions running on the machine, subagents included. Every session is a mycelium colony that grows into free space as it works:
+`agents/` is a companion view for a second monitor: a live map of the Claude Code sessions and Codex threads running on the machine, subagents included. Every session is a mycelium colony that grows into free space as it works:
 
 <img width="1296" alt="Agents view: four sessions, two subagents as mushrooms, and neon spheres showing a commit, a test run, a Python script, an edit, an Asana call and a build" src="https://github.com/user-attachments/assets/7c2650e1-71d3-44b4-bdc5-c3c8373d0367" />
 
@@ -53,7 +53,7 @@ If it starts without a display in the environment (over SSH, from a service or a
 - **Subagents are mushrooms** that sprout on their parent's hyphae near where it was working, grow as they work, and release their spores and wilt when they finish. Sessions launched by another session grow near it, linked by a curve with packets flowing down it, and orbit their parent's nucleus as small motes while they work.
 - **Leaves** grow on the hyphae of a colony that delegates (trifoliate ones for a workflow). While its subagents work, new leaves keep sprouting, sway and glow, and the oldest ones fall.
 - Colonies fade in when they start or work again, and fade out once idle for 10 seconds.
-- Hovering a colony shows its name, model, effort, how long it has been running, what it is doing now, and the CPU, memory and number of processes of its process tree.
+- Hovering a colony shows its name, model, effort, how long it has been running, what it is doing now, and the CPU, memory and number of processes of its process tree. A Codex app-server runs several threads in one process, so its CPU is split among the threads in a turn and its memory evenly.
 
 The icon comes from the tool call. `agents/server.py` (`action()`) splits shell commands into their parts, so `cd x && git commit` counts as a commit and `grep "git push"` as a search:
 
@@ -64,8 +64,8 @@ agents/launch.sh            # starts the server and opens the view fullscreen on
 agents/launch.sh garden     # an alternative view: one plant per agent
 ```
 
-`agents/server.py` (standard library only) reads `~/.claude*/sessions/` to know who is alive and tails each session's `.jsonl` transcript, sending compact events to the page over SSE on `127.0.0.1:47321`, plus once a second the CPU and memory of each session's process tree (from `/proc`). The page draws on a 2D canvas: the grown mycelium is drawn once onto an accumulating layer, and only the moving parts are redrawn every frame (about 11% of one core on the GPU and renderer processes at 60 Hz). Add `#perf` to the URL to see fps and JS time per frame.
+`agents/server.py` (standard library only) reads `~/.claude*/sessions/` to know which Claude Code sessions are alive and tails each session's `.jsonl` transcript. A Codex thread is alive while a `codex` process (the TUI or an app-server, such as the one T3 Code runs) holds its `~/.codex/sessions/**/rollout-*.jsonl` open, as `/proc/<pid>/fd` shows; its rollout is tailed the same way and its tool calls are reported under the matching Claude Code tool (a command as `Bash`, `apply_patch` as `Edit`, `spawn_agent` as `Agent`), so both look alike. Threads named in Codex take that name; the others, the first line of their first prompt. The server sends compact events to the page over SSE on `127.0.0.1:47321`, plus once a second the CPU and memory of each session's process tree (from `/proc`). The page draws on a 2D canvas: the grown mycelium is drawn once onto an accumulating layer, and only the moving parts are redrawn every frame (about 11% of one core on the GPU and renderer processes at 60 Hz). Add `#perf` to the URL to see fps and JS time per frame.
 
 Icons: [Lucide](https://lucide.dev) (ISC) and [Simple Icons](https://simpleicons.org) (CC0), inlined in the page.
 
-The transcript format is internal to Claude Code and not a stable API, so it may change between versions.
+The transcript and rollout formats are internal to Claude Code and Codex and not stable APIs, so they may change between versions.

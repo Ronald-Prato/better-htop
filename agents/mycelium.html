@@ -31,6 +31,7 @@
   .tt .details { border-top: 1px solid #ffffff18; margin-top: 16px; padding-top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; font-size: 12px; }
   .tt .model { display: inline-flex; align-items: center; gap: 6px; }
   .tt .mark { width: 16px; height: 16px; flex: none; fill: #d97757; filter: drop-shadow(0 0 5px rgba(217, 119, 87, .45)); }
+  .tt .mark.codex { fill: none; stroke: #e8eaf0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 5px rgba(232, 234, 240, .35)); }
   .tt .pips { display: inline-flex; gap: 4px; vertical-align: 2px; margin-right: 6px; }
   .tt .pips i { display: block; width: 5px; height: 5px; border-radius: 50%; background: #475064; }
   .tt .pips i.lit { background: var(--accent); box-shadow: 0 0 7px var(--accent); }
@@ -1159,7 +1160,9 @@ function fmtDur(ms) {
 function prettyModel(m) {
   if (!m) return "—";
   const x = /claude-([a-z]+)-(\d+)-(\d+)/.exec(m);
-  return x ? x[1][0].toUpperCase() + x[1].slice(1) + " " + x[2] + "." + x[3] : m;
+  if (x) return x[1][0].toUpperCase() + x[1].slice(1) + " " + x[2] + "." + x[3];
+  const g = /^gpt-([\d.]+)(?:-(.+))?$/.exec(m);  // gpt-6.2-sol -> GPT-6.2 Sol
+  return g ? "GPT-" + g[1] + (g[2] ? " " + g[2].split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") : "") : m;
 }
 const EFFORT = { low: "low", medium: "medium", high: "high", xhigh: "extra high", max: "max" };
 function colonyLabel(c) {
@@ -1193,7 +1196,7 @@ function fillTip(c) {
     (sub ? `<div class="sub">${esc(sub)}</div>` : "") +
     (c.act ? `<div class="now">${iconMarkup(ACTIONS[c.act][0], "currentColor", 15)}<span>${esc(c.desc && c.act !== "text" && c.act !== "prompt" && c.act !== "err" ? c.desc : ACTIONS[c.act][1])}</span></div>` : "") +
     `<div class="details">` +
-    `<span class="model">${CC_MARK}${esc(prettyModel(model))}</span>` +
+    `<span class="model">${m.src === "codex" ? CODEX_MARK : CC_MARK}${esc(prettyModel(model))}</span>` +
     `<span><span class="pips">${pips}</span>${esc(EFFORT[effort] || effort || "—")}</span>` +
     `<span class="muted">${c.dead ? "ran for" : "running"} ${esc(fmtDur(end - start))}</span>` +
     `</div>` + metricsHtml(c, m) + `</div>`;
@@ -1205,13 +1208,16 @@ function metricsHtml(c, m) {
     (bar != null ? `<div class="bar"${color ? ` style="--c:${color}"` : ""}><i style="width:${Math.round(clamp(bar, 0, 1) * 100)}%"></i></div>` : "") + `</div>`;
   let h = "";
   if (c.agent === null && st.cpu != null)
-    h += cell(Math.round(st.cpu) + " %", "cpu", c.cpuI, "hsl(32 95% 62%)") + cell(fmtMB(st.rss), "memory") + cell(String(st.procs), "processes");
+    h += cell(Math.round(st.cpu) + " %", "cpu", c.cpuI, "hsl(32 95% 62%)") + cell(fmtMB(st.rss), "memory") +
+      (st.shared ? cell(String(st.shared), "threads in process") : cell(String(st.procs), "processes"));
   const kids = c.kidList;
   return (h ? `<div class="metrics">${h}</div>` : "") + (kids.length
     ? `<div class="kids">${kids.slice(0, 12).map((k) => `<i style="color:hsl(${Math.round(k.hue)} 85% 68%);background:currentColor"></i>`).join("")}` +
       `<span>${kids.length} ${kids.length === 1 ? "subagent" : "subagents"} working</span></div>` : "");
 }
 // Claude Code mark (simple-icons, CC0)
+// Codex: Lucide square-terminal (ISC)
+const CODEX_MARK = '<svg class="mark codex" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/></svg>';
 const CC_MARK = '<svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10.5h3v3h-3v3h-1.5v3H18v-3h-1.5v3H15v-3H9v3H7.5v-3H6v3H4.5v-3H3v-3H0v-3h3v-6h18Zm-15 0h1.5v-3H6Zm10.5 0H18v-3h-1.5z"/></svg>';
 const EFFORT_LEVEL = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 function placeTip() {

@@ -149,6 +149,8 @@ const ENERGY = { explore: 5, bash: 7, edit: 4, other: 3, spawn: 5 };
 // a new colony, or one that works again, fades in over FADE_MS;
 // a subagent that never closed its turn (killed mid-tool) counts as idle after SUB_STALE_MS
 const MAXTIPS = 10, HIDE_MS = 10e3, FADE_MS = 1500, SUB_STALE_MS = 10 * 60e3;
+// subagent discs: radius from SUB_RMIN to SUB_RMAX as they work, and a cap on their hyphae
+const SUB_RMIN = 22, SUB_RMAX = 62, SUB_QUOTA = 700;
 const byOid = [null];
 const cols = new Map();      // key -> Colony
 const sessions = new Map();  // sessionId -> meta
@@ -175,15 +177,12 @@ class Colony {
     this.I = 0; this.cpuI = 0; this.res = 0; this.drawnRes = 0; this.evRate = 0; this.emberAcc = 0;
     // delegation: leaves on the hyphae and the children working right now
     this.leaves = []; this.leafAcc = 0; this.spawnKind = "leaf"; this.kidList = []; this.wasActive = null;
-    // a subagent is a mushroom on its parent's hyphae: no hyphae of its own, it grows as it works
-    this.mush = !!agent; this.base = { x, y }; this.work = 0; this.gs = 0; this.capS = 0;
-    this.side = hash(key) & 1 ? 1 : -1; this.ph = (hash(key) % 628) / 100;
-    this.spots = this.mush ? [[-0.42, 0.5, 0.13], [0.12, 0.74, 0.1], [0.5, 0.34, 0.12]].map(([a, b, z]) => [a + (this.r() - 0.5) * 0.2, b, z]) : [];
-    if (!this.mush) {
-      grid[cellOf(x, y)] = this.oid;
-      const n = 3 + Math.floor(this.r() * 3);
-      for (let i = 0; i < n; i++) this.tips.push({ x, y, ang: (i / n) * TAU + this.r(), path: [x, y] });
-    }
+    // a subagent is a small round colony of its own, contiguous to its parent's: its hyphae grow
+    // radially inside a circle that widens as it works (rad), so siblings read as touching discs
+    this.sub = !!agent; this.work = 0; this.rad = this.sub ? SUB_RMIN : 0; this.ph = (hash(key) % 628) / 100;
+    grid[cellOf(x, y)] = this.oid;
+    const n = this.sub ? 7 + Math.floor(this.r() * 3) : 3 + Math.floor(this.r() * 3);
+    for (let i = 0; i < n; i++) this.tips.push({ x, y, ang: (i / n) * TAU + (this.sub ? this.r() * 0.3 : this.r()), path: [x, y] });
   }
   // ms timestamp since which this colony has been idle, or null while it works
   get idleSince() {
@@ -213,7 +212,7 @@ class Colony {
 }
 const yieldable = (o) => { const c = byOid[o]; return !c || c.removed || (c.dead && c.alpha < 0.25); };
 
-function liveCount() { let n = 0; for (const c of cols.values()) if (!c.dead && !c.mush) n++; return Math.max(1, n); }
+function liveCount() { let n = 0; for (const c of cols.values()) if (!c.dead && !c.sub) n++; return Math.max(1, n); }
 function quota() { return clamp(Math.floor((GW * GH * 0.85 / liveCount()) * 1.5), 250, 30000); }
 
 // the cell farthest from anything occupied (BFS distance transform)
@@ -271,7 +270,7 @@ function colonyFor(sid, agent, t) {
   }
   let p, hue;
   if (agent) {
-    p = placeMushroom(parent);
+    p = placeSub(parent);
     const hk = hash(key);
     hue = (parent.hue + (hk & 1 ? 1 : -1) * (45 + (hk >> 1) % 50) + 360) % 360;
   } else if (parent) {
@@ -283,19 +282,26 @@ function colonyFor(sid, agent, t) {
   }
   c = new Colony(key, sid, agent || null, p.x, p.y, hue, parent);
   cols.set(key, c);
-  if (c.mush) {
-    c.cy = p.y - 8;
-    if (!replaying) { emitWave(p.x, p.y, 130, 1400, 0.8); for (let k = 0; k < 10; k++) emitSpore(p.x, p.y, hue, 1); }
-  } else {
-    drawNucleus(tx, c);
-    if (parent && !replaying) particles.push({ x0: parent.lastGrow.x, y0: parent.lastGrow.y, x1: p.x, y1: p.y, t0: performance.now(), dur: 1400, hue });
+  drawNucleus(tx, c);
+  if (parent && !replaying) {
+    particles.push({ x0: parent.lastGrow.x, y0: parent.lastGrow.y, x1: p.x, y1: p.y, t0: performance.now(), dur: 1400, hue });
+    if (c.sub) { emitWave(p.x, p.y, 130, 1400, 0.8); for (let k = 0; k < 10; k++) emitSpore(p.x, p.y, hue, 1); }
   }
   return c;
 }
 
 // ---------- growth ----------
+// a subagent's disc widens with the work it does
+function subGrow(c) {
+  c.work++;
+  c.rad = SUB_RMIN + (SUB_RMAX - SUB_RMIN) * (1 - Math.exp(-c.work / 260));
+}
+// a point a colony may grow into: inside the screen and, for a subagent, inside its disc
+const inside = (c, x, y) => x >= 3 && y >= 3 && x <= W - 3 && y <= H - 3 && (!c.sub || Math.hypot(x - c.cx, y - c.cy) <= c.rad);
+// a subagent may lay its hyphae over its parent's, so its disc stays contiguous to it
+const overlaps = (c, o) => c.sub && c.parent && o === c.parent.oid;
 function step(c) {
-  if (c.mush) { c.work++; return; }
+  if (c.sub) subGrow(c);
   const st = STY[c.style] || STY.other, r = c.r;
   if (!c.tips.length && !reseed(c)) { c.energy = 0; return; }
   const i = c.rr++ % c.tips.length, tip = c.tips[i];
@@ -303,12 +309,12 @@ function step(c) {
   for (let k = 0; k < 5; k++) {
     const a = tip.ang + (r() - 0.5) * st.jit * (1 + k * 0.6);
     const nx = tip.x + Math.cos(a) * st.len, ny = tip.y + Math.sin(a) * st.len;
-    if (nx < 3 || ny < 3 || nx > W - 3 || ny > H - 3) continue;
+    if (!inside(c, nx, ny)) continue;
     const o = owner(nx, ny);
     let sc;
-    if (o === 0 || yieldable(o)) sc = 2; else if (o === c.oid) sc = 0.4; else continue;
+    if (o === 0 || yieldable(o)) sc = 2; else if (overlaps(c, o)) sc = 1.4; else if (o === c.oid) sc = 0.4; else continue;
     const o2 = owner(tip.x + Math.cos(a) * st.len * 3, tip.y + Math.sin(a) * st.len * 3);
-    if (o2 === 0) sc += 0.6; else if (o2 !== c.oid && !yieldable(o2)) sc -= 0.8;
+    if (o2 === 0) sc += 0.6; else if (o2 !== c.oid && !yieldable(o2) && !overlaps(c, o2)) sc -= 0.8;
     sc += r() * 0.3;
     if (sc > bestScore) { bestScore = sc; best = { a, nx, ny }; }
   }
@@ -320,15 +326,17 @@ function step(c) {
   if (grid[mi] === 0 || yieldable(grid[mi])) grid[mi] = c.oid;
   tip.x = best.nx; tip.y = best.ny;
   tip.path.push(tip.x, tip.y); if (tip.path.length > PATH_MAX) tip.path.splice(0, 2);
-  tip.ang = best.a + angDiff(Math.atan2(tip.y - c.cy, tip.x - c.cx), best.a) * 0.06;
+  // hyphae keep heading outwards from the nucleus; a subagent's strongly, so its disc grows round
+  tip.ang = best.a + angDiff(Math.atan2(tip.y - c.cy, tip.x - c.cx), best.a) * (c.sub ? 0.22 : 0.06);
   if (r() < st.branch && c.tips.length < MAXTIPS) c.tips.push({ x: tip.x, y: tip.y, ang: tip.ang + (r() < 0.5 ? -1 : 1) * (0.5 + r() * 0.6), path: tip.path.slice(-40) });
   c.lastGrow = { x: tip.x, y: tip.y };
-  if (c.segs.length / 5 > quota() * 1.1) dieback(c);
+  if (c.segs.length / 5 > colQuota(c) * 1.1) dieback(c);
 }
+const colQuota = (c) => (c.sub ? SUB_QUOTA : quota());
 
 // the oldest hyphae die back and free up space (fairy rings)
 function dieback(c) {
-  const drop = c.segs.length / 5 - quota();
+  const drop = c.segs.length / 5 - colQuota(c);
   if (drop <= 0) return;
   for (let k = 0; k < drop; k++) {
     const j = k * 5, ci = cellOf(c.segs[j + 2], c.segs[j + 3]);
@@ -353,9 +361,9 @@ function reseed(c) {
     const j = Math.floor(r() * n) * 5, x = c.segs[j + 2], y = c.segs[j + 3];
     for (let d = 0; d < 8; d++) {
       const a = (d / 8) * TAU + r() * 0.4, nx = x + Math.cos(a) * CELL * 1.5, ny = y + Math.sin(a) * CELL * 1.5;
-      if (nx < 3 || ny < 3 || nx > W - 3 || ny > H - 3) continue;
+      if (!inside(c, nx, ny)) continue;
       const o = owner(nx, ny);
-      if (o === 0 || yieldable(o)) { c.tips.push({ x, y, ang: a, path: [c.segs[j], c.segs[j + 1], x, y] }); return true; }
+      if (o === 0 || yieldable(o) || overlaps(c, o)) { c.tips.push({ x, y, ang: a, path: [c.segs[j], c.segs[j + 1], x, y] }); return true; }
     }
   }
   if (n === 0) { c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] }); return true; }
@@ -370,18 +378,17 @@ function apply(sid, ev) {
   setAction(c, evAction(ev), ev.k === "tool" ? ev.d || ev.tool : "");
   if (ev.k === "text") { c.pulse = performance.now(); c.energy += 1; return; }
   if (ev.k === "err") {
-    if (c.mush) return;
     const s = { x: c.lastGrow.x, y: c.lastGrow.y, rad: 4 + r() * 4 };
     c.stains.push(s); if (!replaying) drawStain(tx, s, c.alpha);
     return;
   }
   if (ev.k === "prompt") {
-    if (!c.mush) for (let k = 0; k < 2; k++) if (c.tips.length < MAXTIPS) c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] });
+    for (let k = 0; k < 2; k++) if (c.tips.length < MAXTIPS) c.tips.push({ x: c.cx, y: c.cy, ang: r() * TAU, path: [c.cx, c.cy] });
     c.energy += 12; c.style = "spawn"; return;
   }
   const cat = category(ev.tool);
   c.style = cat; c.energy += ENERGY[cat] || 3;
-  if (cat === "edit" && !c.mush) {
+  if (cat === "edit") {
     const f = { x: c.lastGrow.x, y: c.lastGrow.y, s: 1.6 + r() * 1.8, hue: c.hue + 25, t: replaying ? 0 : performance.now() };
     c.fruits.push(f); if (!replaying) drawFruit(tx, f, c.alpha);
   }
@@ -441,7 +448,7 @@ function rebuild() {
       for (let j = 0; j < c.segs.length; j += 5) if (c.segs[j + 4] === w) { tx.moveTo(c.segs[j], c.segs[j + 1]); tx.lineTo(c.segs[j + 2], c.segs[j + 3]); any = true; }
       if (any) tx.stroke();
     }
-    if (!c.mush) drawNucleus(tx, c);
+    drawNucleus(tx, c);
     for (const f of c.fruits) drawFruit(tx, f, a);
   }
   for (const c of cols.values()) if (c.alpha > 0.01) for (const s of c.stains) drawStain(tx, s, c.alpha);
@@ -638,76 +645,64 @@ function drawLeaves(now, t, dt) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
-// ---------- mushrooms: each subagent is a fruiting body on its parent's hyphae ----------
-// it sprouts near where the parent was working, grows with the work it does, glows with its
-// intensity, and when it finishes it releases its spores and wilts
-const MUSH_MIN = 9, MUSH_MAX = 22;
-function placeMushroom(parent) {
-  const n = parent.segs.length / 5, g = parent.lastGrow;
-  const others = [];
-  for (const k of cols.values()) if (k.mush && k.parent === parent && !k.removed && !k.dead) others.push(k.base);
+// ---------- subagents: round colonies contiguous to their parent ----------
+// a subagent's disc sits touching its parent's hyphae (near where the parent was working) and
+// tangent to its siblings' discs, so delegating grows a cluster of circles around the parent
+function placeSub(parent) {
+  const R = SUB_RMAX, n = parent.segs.length / 5, g = parent.lastGrow;
+  const sibs = [];
+  for (const k of cols.values()) if (k.sub && k.parent === parent && !k.removed && !k.dead) sibs.push(k);
+  // anchors: recent hyphae of the parent and the rims of its other subagents
+  const anchors = [];
+  const from = Math.max(0, n - 1500), stride = Math.max(1, Math.floor((n - from) / 220));
+  for (let i = from; i < n; i += stride) anchors.push(parent.segs[i * 5 + 2], parent.segs[i * 5 + 3]);
+  if (!anchors.length) anchors.push(parent.cx, parent.cy);
+  for (const s of sibs) for (let d = 0; d < 12; d++) { const a = (d / 12) * TAU; anchors.push(s.cx + Math.cos(a) * R, s.cy + Math.sin(a) * R); }
   let best = null, bs = -1e9;
-  for (let i = Math.max(0, n - 1500); i < n; i++) {
-    const x = parent.segs[i * 5 + 2], y = parent.segs[i * 5 + 3];
-    if (y < 70 || x < 30 || x > W - 30 || y > H - 10) continue;
-    let sc = -0.5 * Math.hypot(x - g.x, y - g.y) - 0.3 * Math.abs(Math.hypot(x - parent.cx, y - parent.cy) - 90);
-    for (const o of others) { const d = Math.hypot(x - o.x, y - o.y); if (d < 70) sc -= (70 - d) * 3; }
-    if (sc > bs) { bs = sc; best = { x, y }; }
+  for (let i = 0; i < anchors.length; i += 2) {
+    for (let d = 0; d < 8; d++) {
+      const a = (d / 8) * TAU, x = anchors[i] + Math.cos(a) * R * 0.85, y = anchors[i + 1] + Math.sin(a) * R * 0.85;
+      if (x < R * 0.7 || y < R * 0.7 || x > W - R * 0.7 || y > H - R * 0.7) continue;
+      // room: free cells count, the parent's hyphae half (it overlaps them a little), anything else against
+      let sc = 0;
+      for (let k = 0; k < 17; k++) {
+        const ka = (k / 8) * TAU + 0.3, kr = k === 16 ? 0 : k < 8 ? R * 0.5 : R * 0.92;
+        const o = owner(x + Math.cos(ka) * kr, y + Math.sin(ka) * kr);
+        sc += o === 0 || yieldable(o) ? 1 : o === parent.oid ? 0.4 : -1.2;
+      }
+      // siblings: never overlapping, best tangent
+      for (const s of sibs) {
+        const dd = Math.hypot(x - s.cx, y - s.cy);
+        if (dd < 2 * R - 6) sc -= (2 * R - dd) * 0.4;
+        else if (dd < 2 * R + 14) sc += 3;
+      }
+      sc -= Math.hypot(x - g.x, y - g.y) / 110;
+      if (sc > bs) { bs = sc; best = { x, y }; }
+    }
   }
-  if (!best) { const a = Math.random() * TAU; best = { x: parent.cx + Math.cos(a) * 70, y: parent.cy + Math.sin(a) * 70 }; }
+  if (!best) { const a = Math.random() * TAU; best = { x: clamp(parent.cx + Math.cos(a) * R, R, W - R), y: clamp(parent.cy + Math.sin(a) * R, R, H - R) }; }
   return best;
 }
-function capPath(cw, ch) {
-  ctx.beginPath();
-  ctx.ellipse(0, 0, cw, ch, 0, Math.PI, TAU); // the dome
-  ctx.quadraticCurveTo(0, ch * 0.3, -cw, 0);   // a slightly curved underside
-}
-function drawMushroom(c, now, t) {
-  const ca = c.alpha;
-  c.gs += (1 - Math.exp(-c.work / 90) - c.gs) * 0.03;
-  const bo = easeOutBack(clamp((now - c.born) / 1200, 0, 1)), I = c.I;
-  const S = c.capS = (MUSH_MIN + (MUSH_MAX - MUSH_MIN) * c.gs) * bo * (1 + 0.15 * I);
+// the edge of a subagent's disc: a faint ring that breathes with its heartbeat and wilts when it stops
+function drawSubRim(c, now, t) {
+  const ca = c.alpha, I = c.I;
+  c.rimR = c.rimR == null ? c.rad : c.rimR + (c.rad - c.rimR) * 0.05;
+  const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 900) : 0;
   const idle = c.idleSince, wilt = idle === null ? 0 : clamp((Date.now() - idle) / HIDE_MS, 0, 1);
-  const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 700) : 0;
-  const sway = Math.sin(t * 1.2 + c.ph) * (1.5 + 2 * I) + wilt * S * 0.8 * c.side;
-  const bx = c.base.x, by = c.base.y, h = S * (1.7 - 0.5 * wilt), topX = bx + sway, topY = by - h;
-  c.cx = topX; c.cy = topY - S * 0.3; // hover and the action sphere follow the cap
-  const spr = sprite(c.hue);
+  const bo = easeOutBack(clamp((now - c.born) / 1200, 0, 1));
+  const R = c.rimR * bo * (1 + 0.04 * b + 0.015 * Math.sin(t * 1.4 + c.ph));
   ctx.globalCompositeOperation = "lighter";
-  // glow: brighter and wider the harder it works, with a beat
-  const gz = S * (3.2 + 4.5 * I) * (1 + 0.3 * b);
-  ctx.globalAlpha = ca * (0.22 + 0.45 * I + 0.4 * b) * (1 - 0.6 * wilt);
-  ctx.drawImage(spr, c.cx - gz / 2, c.cy - gz / 2, gz, gz);
-  // foot: hyphae gathering where it sprouts
-  ctx.globalAlpha = ca * 0.45; ctx.drawImage(spr, bx - S, by - S * 0.5, S * 2, S);
-  // stem
-  ctx.strokeStyle = hsl(c.hue, 30, 84, 1); ctx.lineWidth = Math.max(1.5, S * 0.32); ctx.lineCap = "round";
-  ctx.globalAlpha = ca * 0.6;
-  ctx.beginPath(); ctx.moveTo(bx, by); ctx.quadraticCurveTo(bx - sway * 0.3, by - h * 0.55, topX, topY); ctx.stroke();
-  // cap: tilts with the sway and droops as it wilts; dark behind so it reads over the hyphae
-  const tilt = sway * 0.04 + wilt * 0.7 * c.side, pz = 1 + 0.08 * b, co = Math.cos(tilt) * pz, si = Math.sin(tilt) * pz;
-  ctx.setTransform(co, si, -si, co, topX, topY);
-  const cw = S, ch = S * 0.78, sat = 85 - 45 * wilt;
-  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = ca * 0.75; ctx.fillStyle = "#04060b";
-  capPath(cw, ch); ctx.fill();
-  ctx.globalCompositeOperation = "lighter";
-  ctx.globalAlpha = ca * (0.5 + 0.4 * I); ctx.fillStyle = hsl(c.hue, sat, 60 - 18 * wilt, 1);
-  capPath(cw, ch); ctx.fill();
-  // gills under the cap
-  ctx.globalAlpha = ca * 0.4; ctx.strokeStyle = hsl(c.hue, sat, 82, 1); ctx.lineWidth = 0.7; ctx.beginPath();
-  for (let k = -3; k <= 3; k++) { ctx.moveTo(k * cw * 0.1, ch * 0.18); ctx.lineTo(k * cw * 0.27, ch * 0.04); }
-  ctx.stroke();
-  // rim light and glowing spots
-  ctx.globalAlpha = ca * (0.55 + 0.45 * I); ctx.strokeStyle = hsl(c.hue, 90, 86, 1); ctx.lineWidth = 1.2;
-  ctx.beginPath(); ctx.ellipse(0, 0, cw, ch, 0, Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
-  ctx.fillStyle = hsl(c.hue + 30, 60, 92, 1);
-  ctx.globalAlpha = ca * (0.65 + 0.35 * Math.sin(t * (2 + 6 * I) + c.ph)) * (1 - 0.5 * wilt);
-  for (const z of c.spots) { ctx.beginPath(); ctx.arc(z[0] * cw, -z[1] * ch, z[2] * cw, 0, TAU); ctx.fill(); }
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.strokeStyle = hsl(c.hue, 80, 68, 1);
+  ctx.globalAlpha = ca * (0.08 + 0.12 * I + 0.2 * b) * (1 - 0.6 * wilt);
+  ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(c.cx, c.cy, R, 0, TAU); ctx.stroke();
+  ctx.globalAlpha = ca * (0.22 + 0.25 * I + 0.3 * b) * (1 - 0.6 * wilt);
+  ctx.lineWidth = 1; ctx.setLineDash([2, 5]); ctx.lineDashOffset = -t * (4 + 14 * I);
+  ctx.beginPath(); ctx.arc(c.cx, c.cy, R, 0, TAU); ctx.stroke();
+  ctx.setLineDash([]); ctx.lineDashOffset = 0;
 }
 function finished(c) {
   const p = c.parent;
-  if (c.mush) for (let k = 0; k < 22; k++) emitSpore(c.cx + (Math.random() - 0.5) * c.capS, c.cy, c.hue + 20, 1);
+  if (c.sub) for (let k = 0; k < 22; k++) { const a = Math.random() * TAU; emitSpore(c.cx + Math.cos(a) * c.rad, c.cy + Math.sin(a) * c.rad, c.hue + 20, 1); }
   if (p && !p.removed) { emitWave(p.cx, p.cy, 200, 1600, 0.8); p.beat = now0(); }
 }
 
@@ -734,7 +729,7 @@ function measure(dt) {
     if (resLevel(c) !== c.drawnRes) needResRedraw = true;
     const target = (1 - (1 - 0.85 * c.res) * (1 - 0.6 * clamp(c.evRate / 12, 0, 1))) * (act ? 1 : 0.35);
     c.I += (target - c.I) * k;
-    // a child that just finished: the mushroom releases its spores, the parent pulses
+    // a child that just finished: a subagent's disc releases its spores, the parent pulses
     if (c.parent && c.wasActive === true && !act) finished(c);
     c.wasActive = act;
     // foliage keeps growing while children work
@@ -749,8 +744,8 @@ function measure(dt) {
 function drawMeters(now, t) {
   for (const c of cols.values()) {
     const ca = c.alpha;
-    if (ca <= 0.01 || c.mush) continue;
-    const kids = c.kidList.filter((k) => !k.mush), n = Math.min(kids.length, 10);
+    if (ca <= 0.01 || c.sub) continue;
+    const kids = c.kidList.filter((k) => !k.sub), n = Math.min(kids.length, 10);
     if (!n) continue;
     const R = badgeR(c) * 0.62 + 8 * c.I, vis = ca * (c.active ? 1 : 0.45);
     for (let k = 0; k < n; k++) {
@@ -991,14 +986,12 @@ function colonyBounds(c) {
 // where the sphere sits: on the nucleus of a big colony; above a small one, so it does not hide it
 // 1 while the colony is small (the sphere goes above it), 0 once it is big (on the nucleus)
 function smallness(c) {
-  if (c.mush) return 1;
   const r = badgeR(c), b = colonyBounds(c);
   return clamp((5 * r - b.ext) / (1.8 * r), 0, 1);
 }
 // bigger on the nucleus of a big colony, where there is room for it
 const sphereR = (c) => badgeR(c) * (1 + 0.5 * (1 - smallness(c)));
 function sphereY(c, r) {
-  if (c.mush) return c.cy - c.capS - r - 4; // just above the cap
   const b = colonyBounds(c), small = smallness(c);
   const above = Math.max(r + 6, b.top - r - 8);
   return c.cy + (Math.min(c.cy, above) - c.cy) * small;
@@ -1068,7 +1061,7 @@ function ambient(now, dt) {
     const act = c.active, I = c.I;
     // the more intense, the faster the heartbeat and the more sap runs through the hyphae
     if (now >= c.nextBeat) {
-      emitWave(c.cx, c.cy, (act ? 340 + 220 * I : 220) * (c.mush ? 0.45 : 1), act ? 2800 : 3600, act ? 0.75 + 0.3 * I : 0.45);
+      emitWave(c.cx, c.cy, (act ? 340 + 220 * I : 220) * (c.sub ? 0.45 : 1), act ? 2800 : 3600, act ? 0.75 + 0.3 * I : 0.45);
       c.beat = now; c.nextBeat = now + (act ? 3000 - 1900 * I : 7000) + Math.random() * (2500 - 1500 * I);
     }
     c.sapAcc += dt * (act ? 4 + 16 * I : 1);
@@ -1077,8 +1070,7 @@ function ambient(now, dt) {
     c.sporeAcc += dt * (act ? 3.5 + 7 * I : 0.8);
     while (c.sporeAcc >= 1) {
       c.sporeAcc--;
-      const tp = c.mush ? { x: c.cx + (Math.random() - 0.5) * c.capS * 1.6, y: c.cy - c.capS * 0.2 }
-        : c.tips.length ? c.tips[Math.floor(Math.random() * c.tips.length)] : c.lastGrow;
+      const tp = c.tips.length ? c.tips[Math.floor(Math.random() * c.tips.length)] : c.lastGrow;
       emitSpore(tp.x, tp.y, c.hue);
     }
   }
@@ -1089,7 +1081,7 @@ function ambient(now, dt) {
 function drawLinks(now) {
   for (const c of cols.values()) {
     const p = c.parent;
-    if (!p || c.mush || p.removed || c.removed) continue;
+    if (!p || c.sub || p.removed || c.removed) continue;
     const la = Math.min(p.alpha, c.alpha);
     if (la <= 0.01) continue;
     const dx = c.cx - p.cx, dy = c.cy - p.cy, len = Math.hypot(dx, dy) || 1;
@@ -1119,7 +1111,7 @@ document.addEventListener("mouseleave", () => { mouse = null; });
 
 function colonyAt(x, y) {
   for (const c of cols.values()) if (c.alpha > 0.05) {
-    if (Math.hypot(c.cx - x, c.cy - y) < (c.mush ? c.capS + 6 : 14)) return c;
+    if (Math.hypot(c.cx - x, c.cy - y) < (c.sub ? c.rad : 14)) return c;
     if (c.sphShown && flashLevel(c, performance.now()) > 0.3 && Math.hypot(c.cx - x, c.sphY - y) < (c.sphR || badgeR(c))) return c;
   }
   const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
@@ -1364,11 +1356,11 @@ function frame(now) {
       }
     }
     const ca = c.alpha;
-    if (ca > 0.01 && c.mush) drawMushroom(c, now, t);
-    else if (ca > 0.01) {
+    if (ca > 0.01) {
+      if (c.sub) drawSubRim(c, now, t);
       // nucleus: beats with every wave it sends out
       const b = c.beat ? Math.max(0, 1 - (now - c.beat) / 900) : 0, I = c.I;
-      const s = (c.active ? 28 + 54 * I : 20) * (1 + 0.6 * b);
+      const s = (c.active ? 28 + 54 * I : 20) * (1 + 0.6 * b) * (c.sub ? 0.6 : 1);
       ctx.globalAlpha = ca * ((c.active ? 0.18 + 0.14 * I + (0.08 + 0.1 * I) * Math.sin(t * (1.3 + 4 * I) + c.oid) : 0.1 + 0.06 * Math.sin(t * 0.6 + c.oid)) + 0.5 * b);
       ctx.drawImage(spr, c.cx - s / 2, c.cy - s / 2, s, s);
       // hot: a flickering white core and a slowly turning corona of flares
